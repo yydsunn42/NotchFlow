@@ -1038,18 +1038,6 @@ final class AgentMonitorService: ObservableObject {
                         matchedWaiting = true
                         break
                     }
-                } else if name == "run_command" && isTrueArg(args["BypassSandbox"]) {
-                    let cmd = cleanArgString(args["CommandLine"]) ?? ""
-                    let isSelfRestart = cmd.contains("NotchFlow.app")
-                    if !isSelfRestart && age >= 5.5 {
-                        status = .waiting
-                        detail = "需要授权"
-                        let summary = cleanArgString(args["toolSummary"]) ?? (cmd.isEmpty ? "终端命令" : cmd)
-                        waitingReason = "\(taskTitle)：\(summary)"
-                        isAuthPrompt = true
-                        matchedWaiting = true
-                        break
-                    }
                 } else if hasRequestFeedback(args["ArtifactMetadata"]) {
                     if age >= 2.0 {
                         status = .waiting
