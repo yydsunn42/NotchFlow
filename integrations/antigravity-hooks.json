@@ -1,0 +1,37 @@
+{
+  "notchflow-status": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/Applications/NotchFlow.app/Contents/Resources/integrations/notchflow-report.sh --antigravity SessionStart",
+        "timeout": 3
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/Applications/NotchFlow.app/Contents/Resources/integrations/notchflow-report.sh --antigravity PreInvocation",
+        "timeout": 3
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Applications/NotchFlow.app/Contents/Resources/integrations/notchflow-report.sh --antigravity PreToolUse",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/Applications/NotchFlow.app/Contents/Resources/integrations/notchflow-report.sh --antigravity Stop",
+        "timeout": 3
+      }
+    ]
+  }
+}

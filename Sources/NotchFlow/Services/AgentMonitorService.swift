@@ -1,0 +1,1179 @@
+import AppKit
+import Foundation
+import Network
+
+enum AgentKind: String, Codable, CaseIterable {
+    case antigravity
+    case codex
+    case claude
+    case gemini
+    case custom
+
+    var displayName: String {
+        switch self {
+        case .antigravity: return "Antigravity"
+        case .codex: return "Codex"
+        case .claude: return "Claude"
+        case .gemini: return "Gemini"
+        case .custom: return "Agent"
+        }
+    }
+
+    var defaultBundleId: String? {
+        switch self {
+        case .antigravity: return "com.google.antigravity"
+        case .codex: return "com.apple.Terminal"
+        case .claude: return "com.anthropic.claudefordesktop"
+        case .gemini: return "com.google.antigravity"
+        case .custom: return nil
+        }
+    }
+}
+
+enum AgentStatus: String, Codable {
+    case running
+    case waiting
+    case done
+    case error
+    case idle
+
+    var label: String {
+        switch self {
+        case .running: return "工作中"
+        case .waiting: return "待确认"
+        case .done: return "已完成"
+        case .error: return "出错"
+        case .idle: return "空闲"
+        }
+    }
+}
+
+struct AgentSession: Identifiable {
+    let id: String
+    var agentName: String
+    var kind: AgentKind
+    var status: AgentStatus
+    var title: String
+    var detail: String
+    var updatedAt: Date
+    var runningStartedAt: Date?
+    var appBundleId: String?
+    var isFromHook: Bool
+    var turnKey: String? = nil
+    var waitingKey: String? = nil
+    var waitingReason: String? = nil
+    var isAuthPrompt: Bool = false
+
+    var alertTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        return agentName
+    }
+}
+
+/// Monitors AI coding agents (Antigravity, Codex, and custom scripts) via an embedded
+/// local HTTP server (127.0.0.1:47891) plus passive local session activity sniffing.
+@MainActor
+final class AgentMonitorService: ObservableObject {
+    @Published private(set) var sessions: [AgentSession] = []
+    @Published private(set) var serverPort: UInt16 = 47891
+    @Published private(set) var serverRunning: Bool = false
+    @Published private(set) var lastEventBanner: String?
+
+    var onStatusAlert: ((AgentSession) -> Void)?
+    var debugMediaProvider: (() -> [String: Any])?
+
+    private var listener: NWListener?
+    private var sniffTimer: Timer?
+    private var bannerClearTask: Task<Void, Never>?
+    private var lastSoundPlayedAt: Date = .distantPast
+    private var pendingDoneAlertTasks: [String: Task<Void, Never>] = [:]
+    private var alertedDoneTurnKeys: [String: String] = [:]
+    private var alertedWaitingKeys: [String: String] = [:]
+    private var hasCompletedInitialSniff: Bool = false
+
+    var hasRunningAgent: Bool {
+        sessions.contains { $0.status == .running }
+    }
+
+    var hasWaitingAgent: Bool {
+        sessions.contains { $0.status == .waiting }
+    }
+
+    var primaryCompactStatus: AgentSession? {
+        if let waiting = sessions.first(where: { $0.status == .waiting }) {
+            return waiting
+        }
+        if let running = sessions.first(where: { $0.status == .running }) {
+            return running
+        }
+        if let recentDone = sessions.first(where: {
+            $0.status == .done && Date().timeIntervalSince($0.updatedAt) < 12
+        }) {
+            return recentDone
+        }
+        return nil
+    }
+
+    init() {
+        startHTTPServer()
+        startSniffing()
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        serverRunning = false
+        sniffTimer?.invalidate()
+        sniffTimer = nil
+        bannerClearTask?.cancel()
+        for task in pendingDoneAlertTasks.values {
+            task.cancel()
+        }
+        pendingDoneAlertTasks.removeAll()
+    }
+
+    // MARK: - Actions
+
+    func activateAgentApp(_ session: AgentSession) {
+        let candidates: [String] = [
+            session.appBundleId,
+            session.kind.defaultBundleId,
+            "com.googlecode.iterm2",
+            "com.apple.Terminal"
+        ].compactMap { $0 }
+
+        for bundleId in candidates {
+            if let running = NSWorkspace.shared.runningApplications.first(where: {
+                $0.bundleIdentifier == bundleId
+            }) {
+                running.activate(options: [.activateAllWindows])
+                return
+            }
+        }
+    }
+
+    func clearFinishedSessions() {
+        sessions.removeAll { $0.status == .done || $0.status == .idle || $0.status == .error }
+    }
+
+    func sendDemoEvent() {
+        let demoID = "demo-agent-task"
+        upsertSession(
+            id: demoID,
+            agentName: "Antigravity",
+            kind: .antigravity,
+            status: .running,
+            title: "演示：正在执行构建与代码检查",
+            detail: "工作中",
+            appBundleId: nil,
+            isFromHook: true,
+            forceAlert: false
+        )
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            self?.upsertSession(
+                id: demoID,
+                agentName: "Antigravity",
+                kind: .antigravity,
+                status: .done,
+                title: "演示：任务执行完成",
+                detail: "点击卡片可快速切回对应终端或编辑器",
+                appBundleId: nil,
+                isFromHook: true,
+                forceAlert: true
+            )
+        }
+    }
+
+    func openIntegrationsFolder() {
+        if let resURL = Bundle.main.resourceURL?.appendingPathComponent("integrations"),
+           FileManager.default.fileExists(atPath: resURL.path)
+        {
+            NSWorkspace.shared.open(resURL)
+            return
+        }
+        let cwdDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("integrations")
+        if FileManager.default.fileExists(atPath: cwdDir.path) {
+            NSWorkspace.shared.open(cwdDir)
+        }
+    }
+
+    func copyCurlExample() {
+        let cmd = """
+        curl -s -X POST http://127.0.0.1:\(serverPort)/api/agent/status -H 'Content-Type: application/json' -d '{"agent":"codex","status":"running","title":"正在重构模块","detail":"运行测试中"}'
+        """
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(cmd, forType: .string)
+        showBanner("已复制通用上报命令")
+    }
+
+    // MARK: - Embedded Loopback HTTP Server (127.0.0.1:47891)
+
+    private func startHTTPServer() {
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            let port = NWEndpoint.Port(rawValue: serverPort) ?? 47891
+            let newListener = try NWListener(using: params, on: port)
+
+            newListener.stateUpdateHandler = { [weak self] state in
+                Task { @MainActor in
+                    switch state {
+                    case .ready:
+                        self?.serverRunning = true
+                    case .failed, .cancelled:
+                        self?.serverRunning = false
+                    default:
+                        break
+                    }
+                }
+            }
+
+            newListener.newConnectionHandler = { [weak self] connection in
+                self?.handleConnection(connection)
+            }
+
+            newListener.start(queue: DispatchQueue.global(qos: .utility))
+            listener = newListener
+        } catch {
+            serverRunning = false
+        }
+    }
+
+    private nonisolated func handleConnection(_ connection: NWConnection) {
+        connection.start(queue: DispatchQueue.global(qos: .utility))
+        receiveHTTPRequest(on: connection, buffer: Data())
+    }
+
+    private nonisolated func receiveHTTPRequest(on connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            var accumulated = buffer
+            if let data {
+                accumulated.append(data)
+            }
+
+            if let parsed = Self.tryParseHTTPRequest(accumulated) {
+                Task { @MainActor in
+                    let response = self.routeRequest(method: parsed.method, path: parsed.path, body: parsed.body)
+                    self.sendHTTPResponse(connection: connection, status: response.status, jsonBody: response.json)
+                }
+                return
+            }
+
+            if isComplete || error != nil || accumulated.count > 262_144 {
+                connection.cancel()
+                return
+            }
+
+            self.receiveHTTPRequest(on: connection, buffer: accumulated)
+        }
+    }
+
+    private nonisolated static func tryParseHTTPRequest(_ data: Data) -> (method: String, path: String, body: Data)? {
+        guard let separatorRange = data.range(of: Data("\r\n\r\n".utf8)) else {
+            return nil
+        }
+        let headerData = data.subdata(in: 0..<separatorRange.lowerBound)
+        guard let headerStr = String(data: headerData, encoding: .utf8) else { return nil }
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { return nil }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+        let method = String(parts[0])
+        let path = String(parts[1])
+
+        var contentLength = 0
+        for line in lines.dropFirst() {
+            let lower = line.lowercased()
+            if lower.hasPrefix("content-length:") {
+                let val = lower.replacingOccurrences(of: "content-length:", with: "").trimmingCharacters(in: .whitespaces)
+                contentLength = Int(val) ?? 0
+            }
+        }
+
+        let bodyStart = separatorRange.upperBound
+        let availableBody = data.count - bodyStart
+        if availableBody < contentLength {
+            return nil
+        }
+        let body = data.subdata(in: bodyStart..<(bodyStart + min(contentLength, availableBody)))
+        return (method, path, body)
+    }
+
+    private nonisolated func sendHTTPResponse(connection: NWConnection, status: String, jsonBody: String) {
+        let bodyData = Data(jsonBody.utf8)
+        let headers = [
+            "HTTP/1.1 \(status)",
+            "Content-Type: application/json; charset=utf-8",
+            "Content-Length: \(bodyData.count)",
+            "Connection: close",
+            "",
+            ""
+        ].joined(separator: "\r\n")
+        var payload = Data(headers.utf8)
+        payload.append(bodyData)
+
+        connection.send(content: payload, completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+
+    private func routeRequest(method: String, path: String, body: Data) -> (status: String, json: String) {
+        if method == "GET" && path == "/health" {
+            return ("200 OK", "{\"ok\":true,\"app\":\"NotchFlow\",\"port\":\(serverPort)}")
+        }
+
+        if method == "GET" && path == "/api/debug/media" {
+            let info = debugMediaProvider?() ?? [:]
+            if let data = try? JSONSerialization.data(withJSONObject: info),
+               let str = String(data: data, encoding: .utf8)
+            {
+                return ("200 OK", str)
+            }
+            return ("200 OK", "{}")
+        }
+
+        if method == "GET" && path == "/api/agents" {
+            let items: [[String: Any]] = sessions.map { s in
+                [
+                    "id": s.id,
+                    "agent": s.agentName,
+                    "kind": s.kind.rawValue,
+                    "status": s.status.rawValue,
+                    "title": s.title,
+                    "detail": s.detail,
+                    "updatedAt": ISO8601DateFormatter().string(from: s.updatedAt)
+                ]
+            }
+            if let data = try? JSONSerialization.data(withJSONObject: ["sessions": items]),
+               let str = String(data: data, encoding: .utf8)
+            {
+                return ("200 OK", str)
+            }
+            return ("200 OK", "{\"sessions\":[]}")
+        }
+
+        if method == "POST" && (path == "/api/agent/status" || path == "/agent/status") {
+            guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+                return ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}")
+            }
+            let rawAgent = (obj["agent"] as? String) ?? "custom"
+            let kind = AgentKind(rawValue: rawAgent.lowercased()) ?? {
+                let lower = rawAgent.lowercased()
+                if lower.contains("anti") || lower.contains("agy") { return .antigravity }
+                if lower.contains("gemini") { return .gemini }
+                if lower.contains("codex") || lower.contains("openai") { return .codex }
+                if lower.contains("claude") { return .claude }
+                return .custom
+            }()
+            let id = (obj["id"] as? String) ?? "\(kind.rawValue)-default"
+            let rawStatus = ((obj["status"] as? String) ?? "running").lowercased()
+            let status = AgentStatus(rawValue: rawStatus) ?? .running
+            let title = (obj["title"] as? String) ?? "\(kind.displayName) 任务"
+            let detail = (obj["detail"] as? String) ?? status.label
+            let bundleId = obj["appBundleId"] as? String
+            let important = (obj["important"] as? Bool) ?? false
+            let turnKey = obj["turnId"] as? String
+            let waitingKey = obj["waitingId"] as? String
+            let waitingReason = obj["waitingReason"] as? String
+            let isAuthPrompt = (obj["isAuth"] as? Bool) ?? (status == .waiting)
+
+            upsertSession(
+                id: id,
+                agentName: (obj["agent"] as? String) ?? kind.displayName,
+                kind: kind,
+                status: status,
+                title: title,
+                detail: detail,
+                appBundleId: bundleId,
+                isFromHook: true,
+                forceAlert: important,
+                turnKey: turnKey,
+                waitingKey: waitingKey,
+                waitingReason: waitingReason,
+                isAuthPrompt: isAuthPrompt
+            )
+            return ("200 OK", "{\"ok\":true}")
+        }
+
+        if method == "DELETE" && path.hasPrefix("/api/agent/") {
+            let targetId = String(path.dropFirst("/api/agent/".count))
+            pendingDoneAlertTasks[targetId]?.cancel()
+            pendingDoneAlertTasks.removeValue(forKey: targetId)
+            sessions.removeAll { $0.id == targetId }
+            return ("200 OK", "{\"ok\":true}")
+        }
+
+        return ("404 Not Found", "{\"ok\":false,\"error\":\"not_found\"}")
+    }
+
+    private func upsertSession(
+        id: String,
+        agentName: String,
+        kind: AgentKind,
+        status: AgentStatus,
+        title: String,
+        detail: String,
+        appBundleId: String?,
+        isFromHook: Bool,
+        forceAlert: Bool = false,
+        turnKey: String? = nil,
+        waitingKey: String? = nil,
+        waitingReason: String? = nil,
+        isAuthPrompt: Bool = false,
+        isInitialSeed: Bool = false,
+        sourceAge: TimeInterval = 0
+    ) {
+        let now = Date()
+        if let idx = sessions.firstIndex(where: { $0.id == id }) {
+            let prevStatus = sessions[idx].status
+            if status == .running {
+                pendingDoneAlertTasks[id]?.cancel()
+                pendingDoneAlertTasks.removeValue(forKey: id)
+                if prevStatus != .running {
+                    sessions[idx].runningStartedAt = now
+                }
+            }
+
+            let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanTitle.isEmpty { sessions[idx].title = cleanTitle }
+            sessions[idx].agentName = agentName
+            sessions[idx].kind = kind
+            sessions[idx].status = status
+            sessions[idx].detail = detail
+            sessions[idx].updatedAt = now
+            if let appBundleId { sessions[idx].appBundleId = appBundleId }
+            sessions[idx].isFromHook = sessions[idx].isFromHook || isFromHook
+            sessions[idx].waitingReason = waitingReason
+            sessions[idx].isAuthPrompt = isAuthPrompt
+
+            let resolvedTurnKey: String = {
+                if let turnKey, !turnKey.isEmpty { return turnKey }
+                if status == .running && prevStatus != .running {
+                    return "run-\(Int(now.timeIntervalSince1970 * 1000))"
+                }
+                return sessions[idx].turnKey ?? sessions[idx].title
+            }()
+            sessions[idx].turnKey = resolvedTurnKey
+
+            let resolvedWaitingKey: String? = {
+                if status != .waiting { return nil }
+                if let waitingKey, !waitingKey.isEmpty { return waitingKey }
+                if let existing = sessions[idx].waitingKey, prevStatus == .waiting { return existing }
+                return "w-\(Int(now.timeIntervalSince1970 * 1000))"
+            }()
+            sessions[idx].waitingKey = resolvedWaitingKey
+
+            if isInitialSeed {
+                if status == .done {
+                    alertedDoneTurnKeys[id] = resolvedTurnKey
+                } else if status == .waiting, let wKey = resolvedWaitingKey {
+                    alertedWaitingKeys[id] = wKey
+                }
+            } else {
+                if status == .done {
+                    let shouldAlert = (prevStatus == .running || prevStatus == .waiting || forceAlert)
+                        && alertedDoneTurnKeys[id] != resolvedTurnKey
+                    if shouldAlert {
+                        triggerDebouncedDoneAlert(for: sessions[idx], turnKey: resolvedTurnKey, immediate: forceAlert)
+                    }
+                    sessions[idx].runningStartedAt = nil
+                } else if status == .waiting {
+                    if let wKey = resolvedWaitingKey, alertedWaitingKeys[id] != wKey {
+                        alertedWaitingKeys[id] = wKey
+                        notifyTransition(session: sessions[idx], status: .waiting)
+                        onStatusAlert?(sessions[idx])
+                    }
+                    sessions[idx].runningStartedAt = nil
+                } else if status == .error, prevStatus != .error {
+                    notifyTransition(session: sessions[idx], status: .error)
+                    onStatusAlert?(sessions[idx])
+                    sessions[idx].runningStartedAt = nil
+                }
+            }
+        } else {
+            let resolvedTurnKey = (turnKey?.isEmpty == false)
+                ? turnKey!
+                : "run-\(Int(now.timeIntervalSince1970 * 1000))"
+            let resolvedWaitingKey: String? = status == .waiting
+                ? ((waitingKey?.isEmpty == false) ? waitingKey! : "w-\(Int(now.timeIntervalSince1970 * 1000))")
+                : nil
+
+            let newSession = AgentSession(
+                id: id,
+                agentName: agentName,
+                kind: kind,
+                status: status,
+                title: title,
+                detail: detail,
+                updatedAt: now,
+                runningStartedAt: status == .running ? now : nil,
+                appBundleId: appBundleId,
+                isFromHook: isFromHook,
+                turnKey: resolvedTurnKey,
+                waitingKey: resolvedWaitingKey,
+                waitingReason: waitingReason,
+                isAuthPrompt: isAuthPrompt
+            )
+            sessions.insert(newSession, at: 0)
+
+            if isInitialSeed {
+                if status == .done {
+                    alertedDoneTurnKeys[id] = resolvedTurnKey
+                } else if status == .waiting, let wKey = resolvedWaitingKey {
+                    alertedWaitingKeys[id] = wKey
+                }
+            } else {
+                if status == .waiting, let wKey = resolvedWaitingKey, alertedWaitingKeys[id] != wKey {
+                    alertedWaitingKeys[id] = wKey
+                    notifyTransition(session: newSession, status: .waiting)
+                    onStatusAlert?(newSession)
+                } else if status == .error {
+                    notifyTransition(session: newSession, status: .error)
+                    onStatusAlert?(newSession)
+                } else if status == .done && (forceAlert || sourceAge < 20), alertedDoneTurnKeys[id] != resolvedTurnKey {
+                    triggerDebouncedDoneAlert(for: newSession, turnKey: resolvedTurnKey, immediate: forceAlert)
+                }
+            }
+        }
+
+        sortSessions()
+    }
+
+    private func triggerDebouncedDoneAlert(for session: AgentSession, turnKey: String, immediate: Bool) {
+        let sid = session.id
+        pendingDoneAlertTasks[sid]?.cancel()
+
+        if alertedDoneTurnKeys[sid] == turnKey {
+            return
+        }
+
+        if immediate {
+            alertedDoneTurnKeys[sid] = turnKey
+            notifyTransition(session: session, status: .done)
+            onStatusAlert?(session)
+            return
+        }
+
+        pendingDoneAlertTasks[sid] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingDoneAlertTasks.removeValue(forKey: sid)
+            guard let current = self.sessions.first(where: { $0.id == sid }),
+                  current.status == .done
+            else { return }
+            let currentTurnKey = current.turnKey ?? turnKey
+            guard self.alertedDoneTurnKeys[sid] != currentTurnKey else { return }
+            self.alertedDoneTurnKeys[sid] = currentTurnKey
+            self.notifyTransition(session: current, status: .done)
+            self.onStatusAlert?(current)
+        }
+    }
+
+    private func notifyTransition(session: AgentSession, status: AgentStatus) {
+        let now = Date()
+        let canPlaySound = now.timeIntervalSince(lastSoundPlayedAt) >= 0.6
+        let taskTitle = session.alertTitle
+
+        switch status {
+        case .running:
+            break
+        case .done:
+            if canPlaySound {
+                playGentleSound("Hero", volume: 0.48)
+                lastSoundPlayedAt = now
+            }
+            showBanner("\(taskTitle) 已完成")
+        case .waiting:
+            if canPlaySound {
+                playGentleSound("Purr", volume: 0.44)
+                lastSoundPlayedAt = now
+            }
+            showBanner(session.waitingReason ?? "\(taskTitle) 等待确认")
+        case .error:
+            if canPlaySound {
+                playGentleSound("Blow", volume: 0.40)
+                lastSoundPlayedAt = now
+            }
+            showBanner("\(taskTitle) 执行异常")
+        case .idle:
+            break
+        }
+    }
+
+    private func playGentleSound(_ name: String, volume: Float) {
+        guard let sound = NSSound(named: NSSound.Name(name)) else { return }
+        sound.volume = volume
+        sound.play()
+    }
+
+    private func showBanner(_ text: String) {
+        lastEventBanner = text
+        bannerClearTask?.cancel()
+        bannerClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.lastEventBanner = nil
+        }
+    }
+
+    private func sortSessions() {
+        func priority(_ s: AgentStatus) -> Int {
+            switch s {
+            case .waiting: return 0
+            case .running: return 1
+            case .error: return 2
+            case .done: return 3
+            case .idle: return 4
+            }
+        }
+        sessions.sort {
+            let p0 = priority($0.status)
+            let p1 = priority($1.status)
+            if p0 != p1 { return p0 < p1 }
+            return $0.updatedAt > $1.updatedAt
+        }
+        if sessions.count > 16 {
+            sessions = Array(sessions.prefix(16))
+        }
+    }
+
+    // MARK: - Passive Local Activity Sniffer (Zero-Config Fallback)
+
+    private func startSniffing() {
+        sniffLocalSessions()
+        let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.sniffLocalSessions()
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        sniffTimer = t
+    }
+
+    private func sniffLocalSessions() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let now = Date()
+            let detected = Self.scanLocalAgentLogs(now: now)
+            Task { @MainActor in
+                guard let self else { return }
+                let isInitialSeed = !self.hasCompletedInitialSniff
+                self.hasCompletedInitialSniff = true
+
+                for item in detected {
+                    if let existing = self.sessions.first(where: { $0.id == item.id }),
+                       existing.isFromHook,
+                       Date().timeIntervalSince(existing.updatedAt) < 120
+                    {
+                        continue
+                    }
+                    let sourceAge = max(0, now.timeIntervalSince(item.updatedAt))
+                    self.upsertSession(
+                        id: item.id,
+                        agentName: item.agentName,
+                        kind: item.kind,
+                        status: item.status,
+                        title: item.title,
+                        detail: item.detail,
+                        appBundleId: item.appBundleId,
+                        isFromHook: false,
+                        turnKey: item.turnKey,
+                        waitingKey: item.waitingKey,
+                        waitingReason: item.waitingReason,
+                        isAuthPrompt: item.isAuthPrompt,
+                        isInitialSeed: isInitialSeed,
+                        sourceAge: sourceAge
+                    )
+                }
+            }
+        }
+    }
+
+    private nonisolated static func scanLocalAgentLogs(now: Date = Date()) -> [AgentSession] {
+        var found: [AgentSession] = []
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+
+        // 1. Sniff all recent Antigravity brain transcripts (up to 8 concurrent sessions)
+        let brainDir = home.appendingPathComponent(".gemini/antigravity/brain")
+        if let convDirs = try? fm.contentsOfDirectory(
+            at: brainDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            var recentAgy: [(url: URL, cid: String, modDate: Date)] = []
+            for dir in convDirs {
+                let transcript = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+                if let attrs = try? fm.attributesOfItem(atPath: transcript.path),
+                   let modDate = attrs[.modificationDate] as? Date
+                {
+                    let age = now.timeIntervalSince(modDate)
+                    if age < 900 {
+                        recentAgy.append((url: transcript, cid: dir.lastPathComponent, modDate: modDate))
+                    }
+                }
+            }
+            recentAgy.sort { $0.modDate > $1.modDate }
+            for entry in recentAgy.prefix(8) {
+                if let session = parseAntigravityTranscript(
+                    url: entry.url,
+                    conversationId: entry.cid,
+                    modDate: entry.modDate,
+                    now: now
+                ) {
+                    found.append(session)
+                }
+            }
+        }
+
+        // 2. Sniff all recent Codex CLI sessions (~/.codex/sessions, up to 6 concurrent sessions)
+        let codexDir = home.appendingPathComponent(".codex/sessions")
+        if fm.fileExists(atPath: codexDir.path),
+           let enumerator = fm.enumerator(at: codexDir, includingPropertiesForKeys: [.contentModificationDateKey])
+        {
+            var recentCodex: [(url: URL, name: String, modDate: Date)] = []
+            for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
+                if let vals = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]),
+                   let modDate = vals.contentModificationDate
+                {
+                    let age = now.timeIntervalSince(modDate)
+                    if age < 900 {
+                        recentCodex.append((
+                            url: fileURL,
+                            name: fileURL.deletingPathExtension().lastPathComponent,
+                            modDate: modDate
+                        ))
+                    }
+                }
+            }
+            recentCodex.sort { $0.modDate > $1.modDate }
+            for entry in recentCodex.prefix(6) {
+                if let session = parseCodexSession(
+                    url: entry.url,
+                    name: entry.name,
+                    modDate: entry.modDate,
+                    now: now
+                ) {
+                    found.append(session)
+                }
+            }
+        }
+
+        return found
+    }
+
+    private nonisolated static func parseAntigravityTranscript(
+        url: URL,
+        conversationId: String,
+        modDate: Date,
+        now: Date
+    ) -> AgentSession? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+        guard fileSize > 0 else { return nil }
+
+        // Read head up to 16 KB for initial USER_INPUT topic fallback
+        let headLen = Int(min(fileSize, 16_384))
+        try? handle.seek(toOffset: 0)
+        let headData = handle.readData(ofLength: headLen)
+        var firstUserInputText = ""
+        if let headStr = String(data: headData, encoding: .utf8) {
+            for line in headStr.components(separatedBy: .newlines) where !line.isEmpty {
+                guard let lineData = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                      (obj["type"] as? String) == "USER_INPUT",
+                      let content = obj["content"] as? String
+                else { continue }
+                let cleaned = cleanUserRequestTitle(content)
+                if !cleaned.isEmpty {
+                    firstUserInputText = cleaned
+                    break
+                }
+            }
+        }
+
+        // Read tail up to 98 KB for current task & completion state
+        let tailWindow: UInt64 = 98_304
+        let tailOffset: UInt64 = fileSize > tailWindow ? fileSize - tailWindow : 0
+        try? handle.seek(toOffset: tailOffset)
+        let tailData = handle.readDataToEndOfFile()
+        guard let tailStr = String(data: tailData, encoding: .utf8) else { return nil }
+
+        var rawLines = tailStr.components(separatedBy: .newlines)
+        if tailOffset > 0 && !rawLines.isEmpty {
+            rawLines.removeFirst() // Drop truncated first line
+        }
+
+        var lastUserInputStep = 0
+        var lastUserInputText = ""
+        var hasPendingBackgroundTask = false
+        var lastObj: [String: Any]?
+
+        for line in rawLines where !line.isEmpty {
+            guard let lineData = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
+            else { continue }
+
+            let stepType = obj["type"] as? String ?? ""
+            let stepStatus = obj["status"] as? String ?? ""
+            let stepContent = obj["content"] as? String ?? ""
+
+            if stepType == "USER_INPUT" {
+                if let idx = obj["step_index"] as? Int {
+                    lastUserInputStep = idx
+                }
+                let cleaned = cleanUserRequestTitle(stepContent)
+                if !cleaned.isEmpty {
+                    lastUserInputText = cleaned
+                }
+                hasPendingBackgroundTask = false
+            } else if stepType == "SYSTEM_MESSAGE" {
+                hasPendingBackgroundTask = false
+            } else if stepType == "GENERIC" {
+                if stepStatus == "RUNNING" || stepContent.contains("Tool is running as a background task") {
+                    hasPendingBackgroundTask = true
+                }
+            }
+
+            lastObj = obj
+        }
+
+        guard let lastObj else { return nil }
+
+        let taskTitle: String = {
+            if lastUserInputText.count >= 5 { return truncateTitle(lastUserInputText, maxLen: 26) }
+            if !firstUserInputText.isEmpty { return truncateTitle(firstUserInputText, maxLen: 26) }
+            if !lastUserInputText.isEmpty { return truncateTitle(lastUserInputText, maxLen: 26) }
+            return "Antigravity 会话 (\(conversationId.prefix(6)))"
+        }()
+
+        let lastStepIndex = (lastObj["step_index"] as? Int) ?? 0
+        let lastType = lastObj["type"] as? String ?? ""
+        let lastStatus = lastObj["status"] as? String ?? ""
+        let lastContent = (lastObj["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let toolCalls = lastObj["tool_calls"] as? [[String: Any]] ?? []
+        let age = max(0, now.timeIntervalSince(modDate))
+
+        var status: AgentStatus?
+        var detail = "工作中"
+        var waitingReason: String?
+        var isAuthPrompt = false
+
+        if lastType == "PLANNER_RESPONSE" && !toolCalls.isEmpty {
+            var matchedWaiting = false
+
+            for call in toolCalls {
+                let name = (call["name"] as? String) ?? ""
+                let args = call["args"] as? [String: Any] ?? [:]
+
+                if name == "ask_question" {
+                    if age >= 2.0 {
+                        status = .waiting
+                        detail = "等待选择"
+                        waitingReason = "\(taskTitle) · 等待选择"
+                        isAuthPrompt = false
+                        matchedWaiting = true
+                        break
+                    }
+                } else if name == "run_command" && isTrueArg(args["BypassSandbox"]) {
+                    let cmd = cleanArgString(args["CommandLine"]) ?? ""
+                    let isSelfRestart = cmd.contains("NotchFlow.app")
+                    if !isSelfRestart && age >= 5.5 {
+                        status = .waiting
+                        detail = "需要授权"
+                        let summary = cleanArgString(args["toolSummary"]) ?? (cmd.isEmpty ? "终端命令" : cmd)
+                        waitingReason = "\(taskTitle)：\(summary)"
+                        isAuthPrompt = true
+                        matchedWaiting = true
+                        break
+                    }
+                } else if hasRequestFeedback(args["ArtifactMetadata"]) {
+                    if age >= 2.0 {
+                        status = .waiting
+                        detail = "待确认"
+                        waitingReason = "\(taskTitle) · 方案待确认"
+                        isAuthPrompt = false
+                        matchedWaiting = true
+                        break
+                    }
+                }
+            }
+
+            if !matchedWaiting {
+                if age < 300 {
+                    status = .running
+                    detail = "工作中"
+                } else {
+                    status = .idle
+                    detail = "空闲"
+                }
+            }
+        } else if lastType == "GENERIC" && lastStatus == "WAITING" {
+            status = .waiting
+            detail = "等待确认"
+            waitingReason = "\(taskTitle) · 等待确认"
+            isAuthPrompt = true
+        } else if lastType == "PLANNER_RESPONSE" && lastStatus == "DONE" && toolCalls.isEmpty && !lastContent.isEmpty {
+            if hasPendingBackgroundTask && age < 180 {
+                status = .running
+                detail = "后台任务运行中"
+            } else {
+                status = .done
+                detail = "任务已完成"
+            }
+        } else if ["USER_INPUT", "GENERIC", "SYSTEM_MESSAGE", "CHECKPOINT", "PLANNER_RESPONSE"].contains(lastType) {
+            if age < 300 {
+                status = .running
+                detail = "工作中"
+            } else {
+                status = .idle
+                detail = "空闲"
+            }
+        }
+
+        guard let resolvedStatus = status else { return nil }
+        if resolvedStatus == .idle && age >= 300 {
+            return AgentSession(
+                id: "sniff-antigravity-\(conversationId.prefix(8))",
+                agentName: "Antigravity",
+                kind: .antigravity,
+                status: .idle,
+                title: taskTitle,
+                detail: "空闲",
+                updatedAt: modDate,
+                runningStartedAt: nil,
+                appBundleId: "com.google.antigravity",
+                isFromHook: false,
+                turnKey: "u-\(lastUserInputStep)",
+                waitingKey: nil,
+                waitingReason: nil,
+                isAuthPrompt: false
+            )
+        }
+
+        return AgentSession(
+            id: "sniff-antigravity-\(conversationId.prefix(8))",
+            agentName: "Antigravity",
+            kind: .antigravity,
+            status: resolvedStatus,
+            title: taskTitle,
+            detail: detail,
+            updatedAt: modDate,
+            runningStartedAt: nil,
+            appBundleId: "com.google.antigravity",
+            isFromHook: false,
+            turnKey: "u-\(lastUserInputStep)",
+            waitingKey: resolvedStatus == .waiting ? "w-\(lastStepIndex)" : nil,
+            waitingReason: waitingReason.map { truncateTitle($0, maxLen: 34) },
+            isAuthPrompt: isAuthPrompt
+        )
+    }
+
+    private nonisolated static func parseCodexSession(
+        url: URL,
+        name: String,
+        modDate: Date,
+        now: Date
+    ) -> AgentSession? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+        guard fileSize > 0 else { return nil }
+
+        let headLen = Int(min(fileSize, 16_384))
+        try? handle.seek(toOffset: 0)
+        let headData = handle.readData(ofLength: headLen)
+        var firstPrompt = ""
+        if let headStr = String(data: headData, encoding: .utf8) {
+            for line in headStr.components(separatedBy: .newlines) where !line.isEmpty {
+                if let p = extractCodexUserMessage(from: line) {
+                    firstPrompt = p
+                    break
+                }
+            }
+        }
+
+        let tailWindow: UInt64 = 65_536
+        let tailOffset: UInt64 = fileSize > tailWindow ? fileSize - tailWindow : 0
+        try? handle.seek(toOffset: tailOffset)
+        let tailData = handle.readDataToEndOfFile()
+        let tailStr = String(data: tailData, encoding: .utf8) ?? ""
+        var rawLines = tailStr.components(separatedBy: .newlines)
+        if tailOffset > 0 && !rawLines.isEmpty {
+            rawLines.removeFirst()
+        }
+
+        var lastPrompt = ""
+        var promptCount = 0
+        var lastEventType = ""
+        var lastApprovalReason: String?
+        var waitingIndex = 0
+
+        for (i, line) in rawLines.enumerated() where !line.isEmpty {
+            if let p = extractCodexUserMessage(from: line) {
+                promptCount += 1
+                lastPrompt = p
+                lastApprovalReason = nil
+            }
+            guard let lineData = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
+            else { continue }
+
+            let topType = obj["type"] as? String ?? ""
+            let payload = obj["payload"] as? [String: Any]
+            let payloadType = (payload?["type"] as? String) ?? topType
+            lastEventType = payloadType
+
+            if payloadType == "exec_approval_request" || payloadType == "apply_patch_approval_request" {
+                waitingIndex = i
+                let cmd = payload?["command"] as? [String]
+                let cmdText = cmd?.joined(separator: " ") ?? (payloadType == "apply_patch_approval_request" ? "修改文件" : "执行命令")
+                lastApprovalReason = cmdText
+            } else if payloadType == "task_complete" {
+                lastApprovalReason = nil
+            }
+        }
+
+        let taskTitle: String = {
+            if lastPrompt.count >= 4 { return truncateTitle(lastPrompt, maxLen: 26) }
+            if !firstPrompt.isEmpty { return truncateTitle(firstPrompt, maxLen: 26) }
+            return "Codex 会话"
+        }()
+
+        let age = max(0, now.timeIntervalSince(modDate))
+        let status: AgentStatus
+        var detail = "工作中"
+        var waitingReason: String?
+        var isAuthPrompt = false
+
+        if let reason = lastApprovalReason, age < 600 {
+            status = .waiting
+            detail = "需要授权"
+            waitingReason = truncateTitle("\(taskTitle)：\(reason)", maxLen: 34)
+            isAuthPrompt = true
+        } else if lastEventType == "task_complete" {
+            status = .done
+            detail = "任务已完成"
+        } else if age < 25 {
+            status = .running
+            detail = "工作中"
+        } else if age >= 45 {
+            status = age < 300 ? .done : .idle
+            detail = age < 300 ? "已完成" : "空闲"
+        } else {
+            return nil
+        }
+
+        return AgentSession(
+            id: "sniff-codex-\(name.prefix(12))",
+            agentName: "Codex",
+            kind: .codex,
+            status: status,
+            title: taskTitle,
+            detail: detail,
+            updatedAt: modDate,
+            runningStartedAt: nil,
+            appBundleId: "com.apple.Terminal",
+            isFromHook: false,
+            turnKey: "codex-u-\(promptCount)",
+            waitingKey: status == .waiting ? "codex-w-\(waitingIndex)" : nil,
+            waitingReason: waitingReason,
+            isAuthPrompt: isAuthPrompt
+        )
+    }
+
+    private nonisolated static func extractCodexUserMessage(from line: String) -> String? {
+        guard let lineData = line.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
+        else { return nil }
+
+        let topType = obj["type"] as? String ?? ""
+        let payload = obj["payload"] as? [String: Any]
+        let payloadType = payload?["type"] as? String ?? ""
+
+        if topType == "event_msg" && payloadType == "user_message",
+           let msg = payload?["message"] as? String
+        {
+            let cleaned = cleanUserRequestTitle(msg)
+            return cleaned.isEmpty ? nil : cleaned
+        }
+
+        if topType == "response_item",
+           (payload?["role"] as? String) == "user",
+           let contentArr = payload?["content"] as? [[String: Any]]
+        {
+            for item in contentArr {
+                if let text = item["text"] as? String {
+                    let cleaned = cleanUserRequestTitle(text)
+                    if !cleaned.isEmpty && !cleaned.hasPrefix("#") && !cleaned.hasPrefix("<") {
+                        return cleaned
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func cleanUserRequestTitle(_ raw: String) -> String {
+        var text = raw
+        // Strip XML-like wrapper tags and @[Quote] markers
+        text = text.replacingOccurrences(of: "<USER_REQUEST>", with: "")
+        text = text.replacingOccurrences(of: "</USER_REQUEST>", with: "")
+        text = text.replacingOccurrences(of: "@\\[Quote\\]", with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: "\\[Attachment[^\\]]*\\]", with: "", options: .regularExpression)
+        // Replace markdown links [label](url) -> label
+        text = text.replacingOccurrences(of: "\\[([^\\]]+)\\]\\([^)]+\\)", with: "$1", options: .regularExpression)
+        // Collapse whitespace and newlines
+        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，。、：:,.!?！？"))
+        text = text.trimmingCharacters(in: trimSet)
+        return text
+    }
+
+    private nonisolated static func truncateTitle(_ text: String, maxLen: Int) -> String {
+        if text.count <= maxLen { return text }
+        return String(text.prefix(maxLen)) + "…"
+    }
+
+    private nonisolated static func cleanArgString(_ value: Any?) -> String? {
+        guard var str = value as? String else { return nil }
+        str = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        if str.hasPrefix("\""), str.hasSuffix("\""), str.count >= 2 {
+            str = String(str.dropFirst().dropLast())
+        }
+        str = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        return str.isEmpty ? nil : str
+    }
+
+    private nonisolated static func isTrueArg(_ value: Any?) -> Bool {
+        if let b = value as? Bool { return b }
+        if let n = value as? NSNumber { return n.boolValue }
+        if let s = cleanArgString(value)?.lowercased() {
+            return s == "true" || s == "1"
+        }
+        return false
+    }
+
+    private nonisolated static func hasRequestFeedback(_ value: Any?) -> Bool {
+        if let dict = value as? [String: Any] {
+            return isTrueArg(dict["RequestFeedback"])
+        }
+        if let raw = value as? String {
+            let lower = raw.lowercased()
+            return lower.contains("requestfeedback\": true") || lower.contains("requestfeedback\":true")
+        }
+        return false
+    }
+}

@@ -1,0 +1,2 @@
+# 将下面这行添加到 ~/.codex/config.toml 顶层即可在 Codex 每次完成回复时同步通知 NotchFlow：
+notify = ["/Applications/NotchFlow.app/Contents/Resources/integrations/notchflow-report.sh", "--codex"]
