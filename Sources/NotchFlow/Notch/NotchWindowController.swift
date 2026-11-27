@@ -203,6 +203,15 @@ final class NotchWindowController: NSObject {
         }
     }
 
+    private func isPointInActiveAlertBar(_ point: CGPoint) -> Bool {
+        guard !appState.isExpanded, appState.activeAlert != nil else { return false }
+        let rect = geometry.alertBarScreenRect(
+            leftWingWidth: appState.compactLeftWingWidth,
+            rightWingWidth: appState.compactRightWingWidth
+        )
+        return rect.insetBy(dx: -4, dy: -4).contains(point)
+    }
+
     private func updateMousePassthrough() {
         let inside = currentHitRect().contains(NSEvent.mouseLocation)
         if panel.ignoresMouseEvents == inside {
@@ -226,11 +235,17 @@ final class NotchWindowController: NSObject {
         if inside {
             hoverCloseTask?.cancel()
             hoverCloseTask = nil
+            if isPointInActiveAlertBar(point) {
+                hoverOpenTask?.cancel()
+                hoverOpenTask = nil
+                return
+            }
             if !appState.isExpanded && hoverOpenTask == nil {
                 hoverOpenTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 130_000_000)
                     guard !Task.isCancelled, let self else { return }
-                    if self.currentHitRect().contains(NSEvent.mouseLocation) {
+                    let nowPt = NSEvent.mouseLocation
+                    if self.currentHitRect().contains(nowPt) && !self.isPointInActiveAlertBar(nowPt) {
                         self.appState.isExpanded = true
                     }
                     self.hoverOpenTask = nil
@@ -262,7 +277,13 @@ final class NotchWindowController: NSObject {
     }
 
     private func handleLocalClick() {
-        if !appState.isExpanded && currentHitRect().contains(NSEvent.mouseLocation) {
+        let point = NSEvent.mouseLocation
+        if isPointInActiveAlertBar(point) {
+            hoverOpenTask?.cancel()
+            hoverOpenTask = nil
+            return
+        }
+        if !appState.isExpanded && currentHitRect().contains(point) {
             hoverOpenTask?.cancel()
             appState.isExpanded = true
         } else if appState.isExpanded && appState.activeTab == .clipboard {

@@ -21,6 +21,7 @@ enum AlertTint: Equatable {
 struct NotchAlert: Equatable {
     let icon: String
     let agentKind: AgentKind?
+    let sessionId: String?
     let title: String
     let detail: String
     let tint: AlertTint
@@ -191,13 +192,14 @@ final class AppState: ObservableObject {
     }
 
     func showAlert(_ alert: NotchAlert) {
+        let duration: TimeInterval = alert.tint == .amber ? 6.5 : 5.0
         if let current = activeAlert {
             if alert == current {
-                scheduleAlertDismiss(after: alert.tint == .amber ? 5.5 : 5.0)
+                scheduleAlertDismiss(after: duration)
                 return
             }
             if alert.tint == .amber && current.tint != .amber {
-                presentAlertNow(alert, duration: 5.5)
+                presentAlertNow(alert, duration: duration)
                 return
             }
             if !alertQueue.contains(alert) && alertQueue.count < 4 {
@@ -205,16 +207,40 @@ final class AppState: ObservableObject {
             }
             return
         }
-        presentAlertNow(alert, duration: alert.tint == .amber ? 5.5 : 5.0)
+        presentAlertNow(alert, duration: duration)
     }
 
     func dismissCurrentAlert() {
         alertDismissTask?.cancel()
         if !alertQueue.isEmpty {
             let next = alertQueue.removeFirst()
-            presentAlertNow(next, duration: next.tint == .amber ? 5.5 : 5.0)
+            presentAlertNow(next, duration: next.tint == .amber ? 6.5 : 5.0)
         } else {
             activeAlert = nil
+        }
+    }
+
+    func handleAlertTap(_ alert: NotchAlert) {
+        dismissCurrentAlert()
+        if let kind = alert.agentKind {
+            let targetSession: AgentSession? = {
+                if let sid = alert.sessionId,
+                   let match = agentMonitor.sessions.first(where: { $0.id == sid })
+                {
+                    return match
+                }
+                return agentMonitor.sessions.first(where: { $0.kind == kind && $0.status == .waiting })
+                    ?? agentMonitor.sessions.first(where: { $0.kind == kind && $0.status == .running })
+                    ?? agentMonitor.sessions.first(where: { $0.kind == kind })
+            }()
+
+            if let session = targetSession {
+                agentMonitor.activateAgentApp(session)
+            } else {
+                selectTab(.agent)
+            }
+        } else {
+            selectTab(.pomodoro)
         }
     }
 
@@ -231,7 +257,7 @@ final class AppState: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             if !self.alertQueue.isEmpty {
                 let next = self.alertQueue.removeFirst()
-                self.presentAlertNow(next, duration: next.tint == .amber ? 5.5 : 5.0)
+                self.presentAlertNow(next, duration: next.tint == .amber ? 6.5 : 5.0)
             } else {
                 self.activeAlert = nil
             }
@@ -264,6 +290,7 @@ final class AppState: ObservableObject {
                 self?.showAlert(NotchAlert(
                     icon: "checkmark.circle.fill",
                     agentKind: session.kind,
+                    sessionId: session.id,
                     title: taskTitle,
                     detail: "已完成",
                     tint: .green
@@ -272,6 +299,7 @@ final class AppState: ObservableObject {
                 self?.showAlert(NotchAlert(
                     icon: "bell.badge.fill",
                     agentKind: session.kind,
+                    sessionId: session.id,
                     title: session.waitingReason ?? taskTitle,
                     detail: session.isAuthPrompt ? "需要授权" : "待确认",
                     tint: .amber
@@ -280,6 +308,7 @@ final class AppState: ObservableObject {
                 self?.showAlert(NotchAlert(
                     icon: "exclamationmark.triangle.fill",
                     agentKind: session.kind,
+                    sessionId: session.id,
                     title: taskTitle,
                     detail: "执行出错",
                     tint: .red
@@ -293,6 +322,7 @@ final class AppState: ObservableObject {
             self?.showAlert(NotchAlert(
                 icon: "checkmark.circle.fill",
                 agentKind: nil,
+                sessionId: nil,
                 title: "番茄",
                 detail: mode == .focus ? "专注完成" : "休息结束",
                 tint: .green

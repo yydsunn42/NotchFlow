@@ -133,15 +133,19 @@ struct NotchRootView: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(alert.tint.color.opacity(0.16), in: Capsule())
+
+            if alert.agentKind != nil {
+                Image(systemName: "arrow.up.forward")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
         }
         .padding(.horizontal, 10)
         .frame(maxWidth: .infinity)
         .frame(height: geometry.alertExtraHeight)
         .contentShape(Rectangle())
         .onTapGesture {
-            let target: NotchTab = alert.agentKind != nil ? .agent : .pomodoro
-            appState.dismissCurrentAlert()
-            appState.selectTab(target)
+            appState.handleAlertTap(alert)
         }
     }
 
@@ -281,7 +285,11 @@ struct NotchRootView: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        appState.selectTab(.agent)
+                        if agent.status == .waiting {
+                            appState.agentMonitor.activateAgentApp(agent)
+                        } else {
+                            appState.selectTab(.agent)
+                        }
                     }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)

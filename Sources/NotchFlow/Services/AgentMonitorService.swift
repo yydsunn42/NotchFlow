@@ -138,6 +138,9 @@ final class AgentMonitorService: ObservableObject {
     // MARK: - Actions
 
     func activateAgentApp(_ session: AgentSession) {
+        let runningApps = NSWorkspace.shared.runningApplications
+        var matchedApp: NSRunningApplication?
+
         let candidates: [String] = [
             session.appBundleId,
             session.kind.defaultBundleId,
@@ -146,12 +149,36 @@ final class AgentMonitorService: ObservableObject {
         ].compactMap { $0 }
 
         for bundleId in candidates {
-            if let running = NSWorkspace.shared.runningApplications.first(where: {
-                $0.bundleIdentifier == bundleId
-            }) {
-                running.activate(options: [.activateAllWindows])
-                return
+            if let app = runningApps.first(where: { $0.bundleIdentifier == bundleId }) {
+                matchedApp = app
+                break
             }
+        }
+
+        if matchedApp == nil && session.kind == .codex {
+            matchedApp = runningApps.first {
+                let bid = ($0.bundleIdentifier ?? "").lowercased()
+                let name = ($0.localizedName ?? "").lowercased()
+                if bid.contains("openai.codex") { return true }
+                if name == "codex" || (name.contains("codex") && !name.contains("codexbar")) { return true }
+                return false
+            }
+        }
+
+        if matchedApp == nil && (session.kind == .antigravity || session.kind == .gemini) {
+            matchedApp = runningApps.first {
+                let bid = ($0.bundleIdentifier ?? "").lowercased()
+                let name = ($0.localizedName ?? "").lowercased()
+                return bid.contains("antigravity") || name.contains("antigravity")
+            }
+        }
+
+        guard let target = matchedApp else { return }
+        target.activate(options: [.activateAllWindows])
+        if let url = target.bundleURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg)
         }
     }
 
@@ -1005,7 +1032,7 @@ final class AgentMonitorService: ObservableObject {
             }
         }
 
-        let tailWindow: UInt64 = 65_536
+        let tailWindow: UInt64 = 131_072
         let tailOffset: UInt64 = fileSize > tailWindow ? fileSize - tailWindow : 0
         try? handle.seek(toOffset: tailOffset)
         let tailData = handle.readDataToEndOfFile()
@@ -1017,7 +1044,9 @@ final class AgentMonitorService: ObservableObject {
 
         var lastPrompt = ""
         var promptCount = 0
-        var lastEventType = ""
+        var isTurnActive = false
+        var sawTaskComplete = false
+        var lastTurnId: String?
         var lastApprovalReason: String?
         var waitingIndex = 0
 
@@ -1025,6 +1054,8 @@ final class AgentMonitorService: ObservableObject {
             if let p = extractCodexUserMessage(from: line) {
                 promptCount += 1
                 lastPrompt = p
+                isTurnActive = true
+                sawTaskComplete = false
                 lastApprovalReason = nil
             }
             guard let lineData = line.data(using: .utf8),
@@ -1034,15 +1065,31 @@ final class AgentMonitorService: ObservableObject {
             let topType = obj["type"] as? String ?? ""
             let payload = obj["payload"] as? [String: Any]
             let payloadType = (payload?["type"] as? String) ?? topType
-            lastEventType = payloadType
+            if let tid = (payload?["turn_id"] as? String) ?? (payload?["root_turn_id"] as? String), !tid.isEmpty {
+                lastTurnId = tid
+            }
 
             if payloadType == "exec_approval_request" || payloadType == "apply_patch_approval_request" {
                 waitingIndex = i
                 let cmd = payload?["command"] as? [String]
                 let cmdText = cmd?.joined(separator: " ") ?? (payloadType == "apply_patch_approval_request" ? "修改文件" : "执行命令")
                 lastApprovalReason = cmdText
-            } else if payloadType == "task_complete" {
+                isTurnActive = true
+            } else if payloadType == "task_complete" || payloadType == "turn_aborted" {
+                isTurnActive = false
+                sawTaskComplete = true
                 lastApprovalReason = nil
+            } else if topType == "turn_context"
+                || payloadType == "task_started"
+                || payloadType == "item_started"
+                || payloadType == "function_call"
+                || payloadType == "custom_tool_call"
+                || payloadType == "function_call_output"
+                || payloadType == "custom_tool_call_output"
+                || payloadType == "reasoning"
+            {
+                isTurnActive = true
+                sawTaskComplete = false
             }
         }
 
@@ -1063,21 +1110,25 @@ final class AgentMonitorService: ObservableObject {
             detail = "需要授权"
             waitingReason = truncateTitle("\(taskTitle)：\(reason)", maxLen: 34)
             isAuthPrompt = true
-        } else if lastEventType == "task_complete" {
+        } else if isTurnActive && age < 300 {
+            status = .running
+            detail = "工作中"
+        } else if sawTaskComplete {
             status = .done
             detail = "任务已完成"
         } else if age < 25 {
             status = .running
             detail = "工作中"
-        } else if age >= 45 {
-            status = age < 300 ? .done : .idle
-            detail = age < 300 ? "已完成" : "空闲"
         } else {
-            return nil
+            status = .idle
+            detail = "空闲"
         }
 
+        let sessionSuffix = String(name.suffix(12))
+        let turnKey = lastTurnId.map { "codex-\($0)" } ?? "codex-u-\(promptCount)"
+
         return AgentSession(
-            id: "sniff-codex-\(name.prefix(12))",
+            id: "sniff-codex-\(sessionSuffix)",
             agentName: "Codex",
             kind: .codex,
             status: status,
@@ -1085,9 +1136,9 @@ final class AgentMonitorService: ObservableObject {
             detail: detail,
             updatedAt: modDate,
             runningStartedAt: nil,
-            appBundleId: "com.apple.Terminal",
+            appBundleId: nil,
             isFromHook: false,
-            turnKey: "codex-u-\(promptCount)",
+            turnKey: turnKey,
             waitingKey: status == .waiting ? "codex-w-\(waitingIndex)" : nil,
             waitingReason: waitingReason,
             isAuthPrompt: isAuthPrompt
@@ -1128,6 +1179,9 @@ final class AgentMonitorService: ObservableObject {
 
     private nonisolated static func cleanUserRequestTitle(_ raw: String) -> String {
         var text = raw
+        if let range = text.range(of: "<ADDITIONAL_METADATA>") {
+            text = String(text[..<range.lowerBound])
+        }
         // Strip XML-like wrapper tags and @[Quote] markers
         text = text.replacingOccurrences(of: "<USER_REQUEST>", with: "")
         text = text.replacingOccurrences(of: "</USER_REQUEST>", with: "")

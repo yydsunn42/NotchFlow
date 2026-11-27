@@ -65,6 +65,17 @@ struct NotchGeometry: Equatable {
         )
     }
 
+    func alertBarScreenRect(leftWingWidth: CGFloat, rightWingWidth: CGFloat) -> CGRect {
+        let w = closedWidth(leftWingWidth: leftWingWidth, rightWingWidth: rightWingWidth)
+        let offsetX = closedCenterOffsetX(leftWingWidth: leftWingWidth, rightWingWidth: rightWingWidth)
+        return CGRect(
+            x: screenFrame.midX + offsetX - w / 2,
+            y: screenFrame.maxY - closedHeight - alertExtraHeight,
+            width: w,
+            height: alertExtraHeight
+        )
+    }
+
     static func forScreen(_ screen: NSScreen) -> NotchGeometry {
         let frame = screen.frame
         let topInset = screen.safeAreaInsets.top
