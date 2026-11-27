@@ -125,13 +125,21 @@ final class NotchWindowController: NSObject {
 
     private func setupMonitors() {
         globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            Task { @MainActor in
-                self?.handleMouseMoved()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.handleMouseMoved() }
+            } else {
+                Task { @MainActor in
+                    self?.handleMouseMoved()
+                }
             }
         }
         localMouseMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
-            Task { @MainActor in
-                self?.handleMouseMoved()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.handleMouseMoved() }
+            } else {
+                Task { @MainActor in
+                    self?.handleMouseMoved()
+                }
             }
             return event
         }

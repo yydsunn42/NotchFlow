@@ -40,11 +40,12 @@ final class ClipboardService: ObservableObject {
 
     func start() {
         guard pollTimer == nil else { return }
-        let t = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.checkPasteboard()
             }
         }
+        t.tolerance = 0.3
         RunLoop.main.add(t, forMode: .common)
         pollTimer = t
     }

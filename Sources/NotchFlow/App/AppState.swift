@@ -337,6 +337,7 @@ final class AppState: ObservableObject {
             systemMonitor.stopPolling()
         }
 
+        mediaService.isMusicPanelVisible = (isExpanded && activeTab == .music)
         audioMixer.setPanelVisible(isExpanded && activeTab == .mixer)
         systemHUD.suppressHUD = isExpanded && activeTab == .mixer
     }

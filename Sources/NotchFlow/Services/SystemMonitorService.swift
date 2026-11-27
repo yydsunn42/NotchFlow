@@ -41,11 +41,16 @@ final class SystemMonitorService: ObservableObject {
     func startPolling() {
         guard timer == nil else { return }
         sampleAll()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.timer != nil else { return }
+            self.sampleAll()
+        }
         let t = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.sampleAll()
             }
         }
+        t.tolerance = 0.3
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -53,6 +58,8 @@ final class SystemMonitorService: ObservableObject {
     func stopPolling() {
         timer?.invalidate()
         timer = nil
+        prevCPUTicks = nil
+        prevNetBytes = nil
     }
 
     func sampleAll() {

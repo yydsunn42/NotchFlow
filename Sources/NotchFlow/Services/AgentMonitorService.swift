@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import Network
 
-enum AgentKind: String, Codable, CaseIterable {
+enum AgentKind: String, Codable, CaseIterable, Sendable {
     case antigravity
     case codex
     case claude
@@ -30,7 +30,7 @@ enum AgentKind: String, Codable, CaseIterable {
     }
 }
 
-enum AgentStatus: String, Codable {
+enum AgentStatus: String, Codable, Sendable {
     case running
     case waiting
     case done
@@ -48,7 +48,7 @@ enum AgentStatus: String, Codable {
     }
 }
 
-struct AgentSession: Identifiable {
+struct AgentSession: Identifiable, Sendable {
     let id: String
     var agentName: String
     var kind: AgentKind
@@ -73,6 +73,13 @@ struct AgentSession: Identifiable {
     }
 }
 
+private struct CachedLogEntry: Sendable {
+    let modDate: Date
+    let fileSize: UInt64
+    let session: AgentSession
+    let needsAgeReeval: Bool
+}
+
 /// Monitors AI coding agents (Antigravity, Codex, and custom scripts) via an embedded
 /// local HTTP server (127.0.0.1:47891) plus passive local session activity sniffing.
 @MainActor
@@ -93,6 +100,7 @@ final class AgentMonitorService: ObservableObject {
     private var alertedDoneTurnKeys: [String: String] = [:]
     private var alertedWaitingKeys: [String: String] = [:]
     private var hasCompletedInitialSniff: Bool = false
+    private var logFileCache: [String: CachedLogEntry] = [:]
 
     var hasRunningAgent: Bool {
         sessions.contains { $0.status == .running }
@@ -458,11 +466,46 @@ final class AgentMonitorService: ObservableObject {
         waitingReason: String? = nil,
         isAuthPrompt: Bool = false,
         isInitialSeed: Bool = false,
-        sourceAge: TimeInterval = 0
+        sourceAge: TimeInterval = 0,
+        sourceUpdatedAt: Date? = nil
     ) {
         let now = Date()
+        let effectiveUpdatedAt = sourceUpdatedAt ?? now
         if let idx = sessions.firstIndex(where: { $0.id == id }) {
             let prevStatus = sessions[idx].status
+            let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextTitle = cleanTitle.isEmpty ? sessions[idx].title : cleanTitle
+
+            let resolvedTurnKey: String = {
+                if let turnKey, !turnKey.isEmpty { return turnKey }
+                if status == .running && prevStatus != .running {
+                    return "run-\(Int(now.timeIntervalSince1970 * 1000))"
+                }
+                return sessions[idx].turnKey ?? nextTitle
+            }()
+
+            let resolvedWaitingKey: String? = {
+                if status != .waiting { return nil }
+                if let waitingKey, !waitingKey.isEmpty { return waitingKey }
+                if let existing = sessions[idx].waitingKey, prevStatus == .waiting { return existing }
+                return "w-\(Int(now.timeIntervalSince1970 * 1000))"
+            }()
+
+            let isUnchanged = (prevStatus == status)
+                && (sessions[idx].title == nextTitle)
+                && (sessions[idx].detail == detail)
+                && (sessions[idx].waitingReason == waitingReason)
+                && (sessions[idx].isAuthPrompt == isAuthPrompt)
+                && (sessions[idx].turnKey == resolvedTurnKey)
+                && (sessions[idx].waitingKey == resolvedWaitingKey)
+                && (sessions[idx].agentName == agentName)
+                && (sessions[idx].kind == kind)
+                && abs(sessions[idx].updatedAt.timeIntervalSince(effectiveUpdatedAt)) < 0.5
+
+            if isUnchanged && !isInitialSeed && !forceAlert {
+                return
+            }
+
             if status == .running {
                 pendingDoneAlertTasks[id]?.cancel()
                 pendingDoneAlertTasks.removeValue(forKey: id)
@@ -471,33 +514,17 @@ final class AgentMonitorService: ObservableObject {
                 }
             }
 
-            let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanTitle.isEmpty { sessions[idx].title = cleanTitle }
+            sessions[idx].title = nextTitle
             sessions[idx].agentName = agentName
             sessions[idx].kind = kind
             sessions[idx].status = status
             sessions[idx].detail = detail
-            sessions[idx].updatedAt = now
+            sessions[idx].updatedAt = effectiveUpdatedAt
             if let appBundleId { sessions[idx].appBundleId = appBundleId }
             sessions[idx].isFromHook = sessions[idx].isFromHook || isFromHook
             sessions[idx].waitingReason = waitingReason
             sessions[idx].isAuthPrompt = isAuthPrompt
-
-            let resolvedTurnKey: String = {
-                if let turnKey, !turnKey.isEmpty { return turnKey }
-                if status == .running && prevStatus != .running {
-                    return "run-\(Int(now.timeIntervalSince1970 * 1000))"
-                }
-                return sessions[idx].turnKey ?? sessions[idx].title
-            }()
             sessions[idx].turnKey = resolvedTurnKey
-
-            let resolvedWaitingKey: String? = {
-                if status != .waiting { return nil }
-                if let waitingKey, !waitingKey.isEmpty { return waitingKey }
-                if let existing = sessions[idx].waitingKey, prevStatus == .waiting { return existing }
-                return "w-\(Int(now.timeIntervalSince1970 * 1000))"
-            }()
             sessions[idx].waitingKey = resolvedWaitingKey
 
             if isInitialSeed {
@@ -542,7 +569,7 @@ final class AgentMonitorService: ObservableObject {
                 status: status,
                 title: title,
                 detail: detail,
-                updatedAt: now,
+                updatedAt: effectiveUpdatedAt,
                 runningStartedAt: status == .running ? now : nil,
                 appBundleId: appBundleId,
                 isFromHook: isFromHook,
@@ -678,25 +705,28 @@ final class AgentMonitorService: ObservableObject {
 
     private func startSniffing() {
         sniffLocalSessions()
-        let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.sniffLocalSessions()
             }
         }
+        t.tolerance = 0.4
         RunLoop.main.add(t, forMode: .common)
         sniffTimer = t
     }
 
     private func sniffLocalSessions() {
+        let cacheSnapshot = logFileCache
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let now = Date()
-            let detected = Self.scanLocalAgentLogs(now: now)
+            let scanResult = Self.scanLocalAgentLogs(now: now, cache: cacheSnapshot)
             Task { @MainActor in
                 guard let self else { return }
+                self.logFileCache = scanResult.updatedCache
                 let isInitialSeed = !self.hasCompletedInitialSniff
                 self.hasCompletedInitialSniff = true
 
-                for item in detected {
+                for item in scanResult.sessions {
                     if let existing = self.sessions.first(where: { $0.id == item.id }),
                        existing.isFromHook,
                        Date().timeIntervalSince(existing.updatedAt) < 120
@@ -718,26 +748,31 @@ final class AgentMonitorService: ObservableObject {
                         waitingReason: item.waitingReason,
                         isAuthPrompt: item.isAuthPrompt,
                         isInitialSeed: isInitialSeed,
-                        sourceAge: sourceAge
+                        sourceAge: sourceAge,
+                        sourceUpdatedAt: item.updatedAt
                     )
                 }
             }
         }
     }
 
-    private nonisolated static func scanLocalAgentLogs(now: Date = Date()) -> [AgentSession] {
+    private nonisolated static func scanLocalAgentLogs(
+        now: Date = Date(),
+        cache: [String: CachedLogEntry]
+    ) -> (sessions: [AgentSession], updatedCache: [String: CachedLogEntry]) {
         var found: [AgentSession] = []
+        var updatedCache: [String: CachedLogEntry] = [:]
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
 
-        // 1. Sniff all recent Antigravity brain transcripts (up to 8 concurrent sessions)
+        // 1. Sniff recent Antigravity brain transcripts (up to 8 concurrent sessions)
         let brainDir = home.appendingPathComponent(".gemini/antigravity/brain")
         if let convDirs = try? fm.contentsOfDirectory(
             at: brainDir,
             includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) {
-            var recentAgy: [(url: URL, cid: String, modDate: Date)] = []
+            var recentAgy: [(url: URL, cid: String, modDate: Date, fileSize: UInt64)] = []
             for dir in convDirs {
                 let transcript = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
                 if let attrs = try? fm.attributesOfItem(atPath: transcript.path),
@@ -745,57 +780,147 @@ final class AgentMonitorService: ObservableObject {
                 {
                     let age = now.timeIntervalSince(modDate)
                     if age < 900 {
-                        recentAgy.append((url: transcript, cid: dir.lastPathComponent, modDate: modDate))
+                        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                        recentAgy.append((url: transcript, cid: dir.lastPathComponent, modDate: modDate, fileSize: size))
                     }
                 }
             }
             recentAgy.sort { $0.modDate > $1.modDate }
             for entry in recentAgy.prefix(8) {
+                let cacheKey = "agy:\(entry.cid)"
+                let age = max(0, now.timeIntervalSince(entry.modDate))
+                if let cached = cache[cacheKey],
+                   cached.modDate == entry.modDate,
+                   cached.fileSize == entry.fileSize
+                {
+                    let shouldReeval = cached.needsAgeReeval && (age < 8.0 || age >= 295.0)
+                    if !shouldReeval {
+                        updatedCache[cacheKey] = cached
+                        found.append(cached.session)
+                        continue
+                    }
+                }
                 if let session = parseAntigravityTranscript(
                     url: entry.url,
                     conversationId: entry.cid,
                     modDate: entry.modDate,
                     now: now
                 ) {
+                    let needsReeval = (session.status == .running || session.status == .waiting)
+                    updatedCache[cacheKey] = CachedLogEntry(
+                        modDate: entry.modDate,
+                        fileSize: entry.fileSize,
+                        session: session,
+                        needsAgeReeval: needsReeval
+                    )
                     found.append(session)
                 }
             }
         }
 
-        // 2. Sniff all recent Codex CLI sessions (~/.codex/sessions, up to 6 concurrent sessions)
+        // 2. Sniff recent Codex CLI sessions (only top recent YYYY/MM/DD dirs, up to 6 concurrent sessions)
         let codexDir = home.appendingPathComponent(".codex/sessions")
-        if fm.fileExists(atPath: codexDir.path),
-           let enumerator = fm.enumerator(at: codexDir, includingPropertiesForKeys: [.contentModificationDateKey])
-        {
-            var recentCodex: [(url: URL, name: String, modDate: Date)] = []
-            for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
-                if let vals = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]),
-                   let modDate = vals.contentModificationDate
-                {
-                    let age = now.timeIntervalSince(modDate)
-                    if age < 900 {
-                        recentCodex.append((
-                            url: fileURL,
-                            name: fileURL.deletingPathExtension().lastPathComponent,
-                            modDate: modDate
-                        ))
+        if fm.fileExists(atPath: codexDir.path) {
+            let searchDirs = recentCodexSessionDirectories(under: codexDir, fm: fm)
+            var recentCodex: [(url: URL, name: String, modDate: Date, fileSize: UInt64)] = []
+            for dir in searchDirs {
+                guard let files = try? fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+                for fileURL in files where fileURL.pathExtension == "jsonl" {
+                    if let vals = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                       let modDate = vals.contentModificationDate
+                    {
+                        let age = now.timeIntervalSince(modDate)
+                        if age < 900 {
+                            let size = UInt64(max(0, vals.fileSize ?? 0))
+                            recentCodex.append((
+                                url: fileURL,
+                                name: fileURL.deletingPathExtension().lastPathComponent,
+                                modDate: modDate,
+                                fileSize: size
+                            ))
+                        }
                     }
                 }
             }
             recentCodex.sort { $0.modDate > $1.modDate }
             for entry in recentCodex.prefix(6) {
+                let cacheKey = "codex:\(entry.url.path)"
+                let age = max(0, now.timeIntervalSince(entry.modDate))
+                if let cached = cache[cacheKey],
+                   cached.modDate == entry.modDate,
+                   cached.fileSize == entry.fileSize
+                {
+                    let shouldReeval = cached.needsAgeReeval && (age < 26.0 || age >= 295.0)
+                    if !shouldReeval {
+                        updatedCache[cacheKey] = cached
+                        found.append(cached.session)
+                        continue
+                    }
+                }
                 if let session = parseCodexSession(
                     url: entry.url,
                     name: entry.name,
                     modDate: entry.modDate,
                     now: now
                 ) {
+                    let needsReeval = (session.status == .running || session.status == .waiting)
+                    updatedCache[cacheKey] = CachedLogEntry(
+                        modDate: entry.modDate,
+                        fileSize: entry.fileSize,
+                        session: session,
+                        needsAgeReeval: needsReeval
+                    )
                     found.append(session)
                 }
             }
         }
 
-        return found
+        return (found, updatedCache)
+    }
+
+    private nonisolated static func recentCodexSessionDirectories(under root: URL, fm: FileManager) -> [URL] {
+        var dirs: [URL] = [root]
+        guard let years = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return dirs }
+
+        let yearDirs = years
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            .prefix(2)
+
+        var dayDirs: [URL] = []
+        for yearDir in yearDirs {
+            guard let months = try? fm.contentsOfDirectory(
+                at: yearDir,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            let monthDirs = months
+                .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+                .sorted { $0.lastPathComponent > $1.lastPathComponent }
+                .prefix(2)
+            for monthDir in monthDirs {
+                guard let days = try? fm.contentsOfDirectory(
+                    at: monthDir,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+                let sortedDays = days
+                    .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+                    .sorted { $0.lastPathComponent > $1.lastPathComponent }
+                    .prefix(3)
+                dayDirs.append(contentsOf: sortedDays)
+            }
+        }
+        dirs.append(contentsOf: dayDirs.sorted { $0.path > $1.path }.prefix(3))
+        return dirs
     }
 
     private nonisolated static func parseAntigravityTranscript(

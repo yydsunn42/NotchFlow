@@ -178,7 +178,7 @@ struct WorkingAgentBadgeView: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.04, paused: !isAnimated)) { timeline in
+        TimelineView(.animation(minimumInterval: 0.10, paused: !isAnimated)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let angle = isAnimated ? (t * 165.0).truncatingRemainder(dividingBy: 360.0) : 0.0
             let pulse = isAnimated ? (0.5 + 0.5 * sin(t * 4.2)) : 0.0

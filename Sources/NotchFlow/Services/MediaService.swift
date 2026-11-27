@@ -92,6 +92,14 @@ final class MediaService: ObservableObject {
     @Published var isDraggingSeek: Bool = false
     @Published var dragFraction: Double = 0
 
+    var isMusicPanelVisible: Bool = false {
+        didSet {
+            if isMusicPanelVisible && !oldValue {
+                syncElapsedNow()
+            }
+        }
+    }
+
     var activePlayingTrack: NowPlayingTrack? {
         guard let current = track, current.isPlaying else { return nil }
         return current
@@ -180,7 +188,10 @@ final class MediaService: ObservableObject {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let opts = [key: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
-        isAccessibilityTrusted = AXIsProcessTrusted()
+        let trusted = AXIsProcessTrusted()
+        if isAccessibilityTrusted != trusted {
+            isAccessibilityTrusted = trusted
+        }
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
@@ -644,7 +655,10 @@ final class MediaService: ObservableObject {
             return
         }
 
-        isAccessibilityTrusted = AXIsProcessTrusted()
+        let trusted = AXIsProcessTrusted()
+        if isAccessibilityTrusted != trusted {
+            isAccessibilityTrusted = trusted
+        }
 
         if !neteaseOnlyMode {
             if isAppRunning("com.apple.Music"), let musicTrack = queryAppleMusic() {
@@ -689,18 +703,22 @@ final class MediaService: ObservableObject {
 
     private func startNetEaseWatchTimer() {
         neteaseWatchTimer?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.syncNetEaseBackgroundPlayback()
             }
         }
+        timer.tolerance = 0.5
         RunLoop.main.add(timer, forMode: .common)
         neteaseWatchTimer = timer
     }
 
     private func syncNetEaseBackgroundPlayback() {
         guard neteaseOnlyMode else { return }
-        isAccessibilityTrusted = AXIsProcessTrusted()
+        let trusted = AXIsProcessTrusted()
+        if isAccessibilityTrusted != trusted {
+            isAccessibilityTrusted = trusted
+        }
 
         guard let neteaseApp = runningNetEaseApp() else {
             if track != nil {
@@ -711,8 +729,15 @@ final class MediaService: ObservableObject {
             return
         }
 
-        let audioOutputting = PerAppAudioMixerService.isBundleOutputtingAudio(neteaseBundleID)
         let streamIsNetEase = (mediaControlPath != nil && lastStreamBundleID == neteaseBundleID)
+        if streamIsNetEase {
+            if track?.isPlaying == true {
+                consecutiveNetEaseSilentTicks = 0
+            }
+            return
+        }
+
+        let audioOutputting = PerAppAudioMixerService.isBundleOutputtingAudio(neteaseBundleID)
 
         if audioOutputting {
             consecutiveNetEaseSilentTicks = 0
@@ -726,19 +751,17 @@ final class MediaService: ObservableObject {
                 track = buildNetEaseTrack(from: lastNetEaseSnapshot, fallbackPlaying: true)
                 lastElapsedTick = Date()
             }
-            if !streamIsNetEase {
-                inspectNetEaseAsync(pid: neteaseApp.processIdentifier)
-            }
+            inspectNetEaseAsync(pid: neteaseApp.processIdentifier)
         } else {
             consecutiveNetEaseSilentTicks += 1
-            let axConfirmedPaused = (!streamIsNetEase && lastNetEaseSnapshot?.isPlaying == false)
+            let axConfirmedPaused = (lastNetEaseSnapshot?.isPlaying == false)
             if consecutiveNetEaseSilentTicks >= 2 || axConfirmedPaused {
                 if var current = track, current.bundleIdentifier == neteaseBundleID, current.isPlaying {
                     current.isPlaying = false
                     track = current
                 }
             }
-            if !streamIsNetEase && isAccessibilityTrusted && (track?.isPlaying == true) {
+            if isAccessibilityTrusted && (track?.isPlaying == true) {
                 inspectNetEaseAsync(pid: neteaseApp.processIdentifier)
             }
         }
@@ -1393,28 +1416,29 @@ final class MediaService: ObservableObject {
     private func startElapsedTick() {
         elapsedTimer?.invalidate()
         lastElapsedTick = Date()
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
-                if self.neteaseOnlyMode && !self.isAppRunning(self.neteaseBundleID) && self.track != nil {
-                    self.clearTrack()
-                    return
-                }
-                let now = Date()
-                let dt = now.timeIntervalSince(self.lastElapsedTick)
-                self.lastElapsedTick = now
-                guard !self.isDraggingSeek, var current = self.track, current.isPlaying else { return }
-                if current.duration > 0 {
-                    current.elapsed = min(current.elapsed + dt, current.duration)
-                } else {
-                    current.elapsed += dt
-                }
-                self.track = current
-                self.updateActiveLyricIndex(for: current.elapsed)
+                guard let self, self.isMusicPanelVisible else { return }
+                self.syncElapsedNow()
             }
         }
+        timer.tolerance = 0.15
         RunLoop.main.add(timer, forMode: .common)
         elapsedTimer = timer
+    }
+
+    private func syncElapsedNow() {
+        let now = Date()
+        let dt = now.timeIntervalSince(lastElapsedTick)
+        lastElapsedTick = now
+        guard dt > 0, !isDraggingSeek, var current = track, current.isPlaying else { return }
+        if current.duration > 0 {
+            current.elapsed = min(current.elapsed + dt, current.duration)
+        } else {
+            current.elapsed += dt
+        }
+        track = current
+        updateActiveLyricIndex(for: current.elapsed)
     }
 
     private func isAppRunning(_ bundleID: String) -> Bool {

@@ -99,14 +99,14 @@ final class PomodoroService: ObservableObject {
         isRunning = true
 
         tickTimer?.invalidate()
-        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.tick()
             }
         }
-        if let tickTimer {
-            RunLoop.main.add(tickTimer, forMode: .common)
-        }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        tickTimer = timer
     }
 
     func pause() {
@@ -131,7 +131,7 @@ final class PomodoroService: ObservableObject {
         if left <= 0 {
             remainingSeconds = 0
             finishSession()
-        } else {
+        } else if Int(ceil(left)) != Int(ceil(remainingSeconds)) {
             remainingSeconds = left
         }
     }
