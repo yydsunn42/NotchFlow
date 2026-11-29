@@ -94,8 +94,13 @@ final class MediaService: ObservableObject {
 
     var isMusicPanelVisible: Bool = false {
         didSet {
-            if isMusicPanelVisible && !oldValue {
+            guard isMusicPanelVisible != oldValue else { return }
+            if isMusicPanelVisible {
                 syncElapsedNow()
+                startElapsedTick()
+            } else {
+                elapsedTimer?.invalidate()
+                elapsedTimer = nil
             }
         }
     }
@@ -164,7 +169,7 @@ final class MediaService: ObservableObject {
         } else {
             startFallbackPolling()
         }
-        startElapsedTick()
+        lastElapsedTick = Date()
         startNetEaseWatchTimer()
     }
 
@@ -856,6 +861,12 @@ final class MediaService: ObservableObject {
     // MARK: - NetEase AXUIElement Deep Inspector & Controls
 
     private nonisolated static func inspectNetEaseAX(pid: pid_t, enableCEF: Bool) -> NetEaseAXSnapshot {
+        autoreleasepool {
+            performInspectNetEaseAX(pid: pid, enableCEF: enableCEF)
+        }
+    }
+
+    private nonisolated static func performInspectNetEaseAX(pid: pid_t, enableCEF: Bool) -> NetEaseAXSnapshot {
         let axApp = AXUIElementCreateApplication(pid)
         if enableCEF {
             AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)

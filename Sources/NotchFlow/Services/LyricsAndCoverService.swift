@@ -19,9 +19,22 @@ struct EnrichedTrackMetadata {
 @MainActor
 final class LyricsAndCoverService {
     private var cache: [String: EnrichedTrackMetadata] = [:]
+    private var cacheOrder: [String] = []
+    private let maxCacheEntries = 20
 
     func cachedMetadata(title: String, artist: String) -> EnrichedTrackMetadata? {
         cache[Self.cacheKey(title: title, artist: artist)]
+    }
+
+    private func storeInCache(_ result: EnrichedTrackMetadata, for key: String) {
+        if cache[key] == nil && cacheOrder.count >= maxCacheEntries {
+            let oldest = cacheOrder.removeFirst()
+            cache.removeValue(forKey: oldest)
+        } else {
+            cacheOrder.removeAll { $0 == key }
+        }
+        cache[key] = result
+        cacheOrder.append(key)
     }
 
     func fetchMetadata(title: String, artist: String, needsArtwork: Bool) async -> EnrichedTrackMetadata {
@@ -63,7 +76,7 @@ final class LyricsAndCoverService {
         }
 
         let result = EnrichedTrackMetadata(artwork: artwork, duration: duration, lyrics: lyrics)
-        cache[key] = result
+        storeInCache(result, for: key)
         return result
     }
 
@@ -197,7 +210,7 @@ final class LyricsAndCoverService {
               let first = songs.first,
               let album = first["album"] as? [String: Any],
               let picUrlStr = album["picUrl"] as? String,
-              let picURL = URL(string: "\(picUrlStr)?param=360y360")
+              let picURL = URL(string: "\(picUrlStr)?param=240y240")
         else { return nil }
 
         return await fetchImage(url: picURL)
@@ -230,7 +243,7 @@ final class LyricsAndCoverService {
               let art100 = first["artworkUrl100"] as? String
         else { return nil }
 
-        let hd = art100.replacingOccurrences(of: "100x100bb", with: "600x600bb")
+        let hd = art100.replacingOccurrences(of: "100x100bb", with: "256x256bb")
         guard let imgURL = URL(string: hd) else { return nil }
         return await fetchImage(url: imgURL)
     }

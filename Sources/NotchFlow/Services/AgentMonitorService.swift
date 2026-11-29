@@ -726,7 +726,9 @@ final class AgentMonitorService: ObservableObject {
                 let isInitialSeed = !self.hasCompletedInitialSniff
                 self.hasCompletedInitialSniff = true
 
+                var seenIds = Set<String>()
                 for item in scanResult.sessions {
+                    seenIds.insert(item.id)
                     if let existing = self.sessions.first(where: { $0.id == item.id }),
                        existing.isFromHook,
                        Date().timeIntervalSince(existing.updatedAt) < 120
@@ -751,6 +753,30 @@ final class AgentMonitorService: ObservableObject {
                         sourceAge: sourceAge,
                         sourceUpdatedAt: item.updatedAt
                     )
+                }
+
+                // Sweep any non-hook session stuck in running/waiting after leaving active scan or >= 300s
+                var sweptAny = false
+                for i in self.sessions.indices {
+                    guard !self.sessions[i].isFromHook,
+                          self.sessions[i].status == .running || self.sessions[i].status == .waiting
+                    else { continue }
+                    let missingOrExpired = !seenIds.contains(self.sessions[i].id)
+                        || now.timeIntervalSince(self.sessions[i].updatedAt) >= 300
+                    if missingOrExpired {
+                        let sid = self.sessions[i].id
+                        self.pendingDoneAlertTasks[sid]?.cancel()
+                        self.pendingDoneAlertTasks.removeValue(forKey: sid)
+                        self.sessions[i].status = .idle
+                        self.sessions[i].detail = "空闲"
+                        self.sessions[i].waitingKey = nil
+                        self.sessions[i].waitingReason = nil
+                        self.sessions[i].runningStartedAt = nil
+                        sweptAny = true
+                    }
+                }
+                if sweptAny {
+                    self.sortSessions()
                 }
             }
         }
@@ -929,19 +955,20 @@ final class AgentMonitorService: ObservableObject {
         modDate: Date,
         now: Date
     ) -> AgentSession? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
+        autoreleasepool {
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? handle.close() }
 
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
-        guard fileSize > 0 else { return nil }
+            let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+            guard fileSize > 0 else { return nil }
 
-        // Read head up to 16 KB for initial USER_INPUT topic fallback
-        let headLen = Int(min(fileSize, 16_384))
-        try? handle.seek(toOffset: 0)
-        let headData = handle.readData(ofLength: headLen)
-        var firstUserInputText = ""
-        if let headStr = String(data: headData, encoding: .utf8) {
-            for line in headStr.components(separatedBy: .newlines) where !line.isEmpty {
+            // Read head up to 16 KB for initial USER_INPUT topic fallback (UTF-8 safe line slicing)
+            let headLimit: UInt64 = 16_384
+            let headLen = Int(min(fileSize, headLimit))
+            try? handle.seek(toOffset: 0)
+            let headData = handle.readData(ofLength: headLen)
+            var firstUserInputText = ""
+            for line in decodeHeadLines(headData, isTruncated: fileSize > headLimit) where !line.isEmpty {
                 guard let lineData = line.data(using: .utf8),
                       let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                       (obj["type"] as? String) == "USER_INPUT",
@@ -953,104 +980,120 @@ final class AgentMonitorService: ObservableObject {
                     break
                 }
             }
-        }
 
-        // Read tail up to 98 KB for current task & completion state
-        let tailWindow: UInt64 = 98_304
-        let tailOffset: UInt64 = fileSize > tailWindow ? fileSize - tailWindow : 0
-        try? handle.seek(toOffset: tailOffset)
-        let tailData = handle.readDataToEndOfFile()
-        guard let tailStr = String(data: tailData, encoding: .utf8) else { return nil }
+            // Read tail up to 98 KB for current task & completion state (UTF-8 safe line slicing)
+            let tailWindow: UInt64 = 98_304
+            let tailOffset: UInt64 = fileSize > tailWindow ? fileSize - tailWindow : 0
+            try? handle.seek(toOffset: tailOffset)
+            let tailData = handle.readDataToEndOfFile()
+            let rawLines = decodeTailLines(tailData, isTruncated: tailOffset > 0)
 
-        var rawLines = tailStr.components(separatedBy: .newlines)
-        if tailOffset > 0 && !rawLines.isEmpty {
-            rawLines.removeFirst() // Drop truncated first line
-        }
+            var lastUserInputStep = 0
+            var lastUserInputText = ""
+            var hasPendingBackgroundTask = false
+            var lastObj: [String: Any]?
 
-        var lastUserInputStep = 0
-        var lastUserInputText = ""
-        var hasPendingBackgroundTask = false
-        var lastObj: [String: Any]?
+            for line in rawLines where !line.isEmpty {
+                guard let lineData = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
+                else { continue }
 
-        for line in rawLines where !line.isEmpty {
-            guard let lineData = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
-            else { continue }
+                let stepType = obj["type"] as? String ?? ""
+                let stepStatus = obj["status"] as? String ?? ""
+                let stepContent = obj["content"] as? String ?? ""
 
-            let stepType = obj["type"] as? String ?? ""
-            let stepStatus = obj["status"] as? String ?? ""
-            let stepContent = obj["content"] as? String ?? ""
-
-            if stepType == "USER_INPUT" {
-                if let idx = obj["step_index"] as? Int {
-                    lastUserInputStep = idx
-                }
-                let cleaned = cleanUserRequestTitle(stepContent)
-                if !cleaned.isEmpty {
-                    lastUserInputText = cleaned
-                }
-                hasPendingBackgroundTask = false
-            } else if stepType == "SYSTEM_MESSAGE" {
-                hasPendingBackgroundTask = false
-            } else if stepType == "GENERIC" {
-                if stepStatus == "RUNNING" || stepContent.contains("Tool is running as a background task") {
-                    hasPendingBackgroundTask = true
-                }
-            }
-
-            lastObj = obj
-        }
-
-        guard let lastObj else { return nil }
-
-        let taskTitle: String = {
-            if lastUserInputText.count >= 5 { return truncateTitle(lastUserInputText, maxLen: 26) }
-            if !firstUserInputText.isEmpty { return truncateTitle(firstUserInputText, maxLen: 26) }
-            if !lastUserInputText.isEmpty { return truncateTitle(lastUserInputText, maxLen: 26) }
-            return "Antigravity 会话 (\(conversationId.prefix(6)))"
-        }()
-
-        let lastStepIndex = (lastObj["step_index"] as? Int) ?? 0
-        let lastType = lastObj["type"] as? String ?? ""
-        let lastStatus = lastObj["status"] as? String ?? ""
-        let lastContent = (lastObj["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let toolCalls = lastObj["tool_calls"] as? [[String: Any]] ?? []
-        let age = max(0, now.timeIntervalSince(modDate))
-
-        var status: AgentStatus?
-        var detail = "工作中"
-        var waitingReason: String?
-        var isAuthPrompt = false
-
-        if lastType == "PLANNER_RESPONSE" && !toolCalls.isEmpty {
-            var matchedWaiting = false
-
-            for call in toolCalls {
-                let name = (call["name"] as? String) ?? ""
-                let args = call["args"] as? [String: Any] ?? [:]
-
-                if name == "ask_question" {
-                    if age >= 2.0 {
-                        status = .waiting
-                        detail = "等待选择"
-                        waitingReason = "\(taskTitle) · 等待选择"
-                        isAuthPrompt = false
-                        matchedWaiting = true
-                        break
+                if stepType == "USER_INPUT" {
+                    if let idx = obj["step_index"] as? Int {
+                        lastUserInputStep = idx
                     }
-                } else if hasRequestFeedback(args["ArtifactMetadata"]) {
-                    if age >= 2.0 {
-                        status = .waiting
-                        detail = "待确认"
-                        waitingReason = "\(taskTitle) · 方案待确认"
-                        isAuthPrompt = false
-                        matchedWaiting = true
-                        break
+                    let cleaned = cleanUserRequestTitle(stepContent)
+                    if !cleaned.isEmpty {
+                        lastUserInputText = cleaned
+                    }
+                    hasPendingBackgroundTask = false
+                } else if stepType == "SYSTEM_MESSAGE" {
+                    hasPendingBackgroundTask = false
+                } else if stepType == "GENERIC" {
+                    if stepStatus == "RUNNING" || stepContent.contains("Tool is running as a background task") {
+                        hasPendingBackgroundTask = true
                     }
                 }
+
+                lastObj = obj
             }
 
-            if !matchedWaiting {
+            guard let lastObj else { return nil }
+
+            let taskTitle: String = {
+                if lastUserInputText.count >= 5 { return truncateTitle(lastUserInputText, maxLen: 26) }
+                if !firstUserInputText.isEmpty { return truncateTitle(firstUserInputText, maxLen: 26) }
+                if !lastUserInputText.isEmpty { return truncateTitle(lastUserInputText, maxLen: 26) }
+                return "Antigravity 会话 (\(conversationId.prefix(6)))"
+            }()
+
+            let lastStepIndex = (lastObj["step_index"] as? Int) ?? 0
+            let lastType = lastObj["type"] as? String ?? ""
+            let lastStatus = lastObj["status"] as? String ?? ""
+            let lastContent = (lastObj["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let toolCalls = lastObj["tool_calls"] as? [[String: Any]] ?? []
+            let age = max(0, now.timeIntervalSince(modDate))
+
+            var status: AgentStatus?
+            var detail = "工作中"
+            var waitingReason: String?
+            var isAuthPrompt = false
+
+            if lastType == "PLANNER_RESPONSE" && !toolCalls.isEmpty {
+                var matchedWaiting = false
+
+                for call in toolCalls {
+                    let name = (call["name"] as? String) ?? ""
+                    let args = call["args"] as? [String: Any] ?? [:]
+
+                    if name == "ask_question" {
+                        if age >= 2.0 {
+                            status = .waiting
+                            detail = "等待选择"
+                            waitingReason = "\(taskTitle) · 等待选择"
+                            isAuthPrompt = false
+                            matchedWaiting = true
+                            break
+                        }
+                    } else if hasRequestFeedback(args["ArtifactMetadata"]) {
+                        if age >= 2.0 {
+                            status = .waiting
+                            detail = "待确认"
+                            waitingReason = "\(taskTitle) · 方案待确认"
+                            isAuthPrompt = false
+                            matchedWaiting = true
+                            break
+                        }
+                    }
+                }
+
+                if !matchedWaiting {
+                    if age < 300 {
+                        status = .running
+                        detail = "工作中"
+                    } else {
+                        status = .idle
+                        detail = "空闲"
+                    }
+                }
+            } else if lastType == "GENERIC" && lastStatus == "WAITING" {
+                status = .waiting
+                detail = "等待确认"
+                waitingReason = "\(taskTitle) · 等待确认"
+                isAuthPrompt = true
+            } else if lastType == "PLANNER_RESPONSE" && lastStatus == "DONE" && toolCalls.isEmpty && !lastContent.isEmpty {
+                if hasPendingBackgroundTask && age < 180 {
+                    status = .running
+                    detail = "后台任务运行中"
+                } else {
+                    status = .done
+                    detail = "任务已完成"
+                }
+            } else if ["USER_INPUT", "GENERIC", "SYSTEM_MESSAGE", "CHECKPOINT", "PLANNER_RESPONSE"].contains(lastType) {
                 if age < 300 {
                     status = .running
                     detail = "工作中"
@@ -1059,65 +1102,44 @@ final class AgentMonitorService: ObservableObject {
                     detail = "空闲"
                 }
             }
-        } else if lastType == "GENERIC" && lastStatus == "WAITING" {
-            status = .waiting
-            detail = "等待确认"
-            waitingReason = "\(taskTitle) · 等待确认"
-            isAuthPrompt = true
-        } else if lastType == "PLANNER_RESPONSE" && lastStatus == "DONE" && toolCalls.isEmpty && !lastContent.isEmpty {
-            if hasPendingBackgroundTask && age < 180 {
-                status = .running
-                detail = "后台任务运行中"
-            } else {
-                status = .done
-                detail = "任务已完成"
-            }
-        } else if ["USER_INPUT", "GENERIC", "SYSTEM_MESSAGE", "CHECKPOINT", "PLANNER_RESPONSE"].contains(lastType) {
-            if age < 300 {
-                status = .running
-                detail = "工作中"
-            } else {
-                status = .idle
-                detail = "空闲"
-            }
-        }
 
-        guard let resolvedStatus = status else { return nil }
-        if resolvedStatus == .idle && age >= 300 {
+            guard let resolvedStatus = status else { return nil }
+            if resolvedStatus == .idle && age >= 300 {
+                return AgentSession(
+                    id: "sniff-antigravity-\(conversationId.prefix(8))",
+                    agentName: "Antigravity",
+                    kind: .antigravity,
+                    status: .idle,
+                    title: taskTitle,
+                    detail: "空闲",
+                    updatedAt: modDate,
+                    runningStartedAt: nil,
+                    appBundleId: "com.google.antigravity",
+                    isFromHook: false,
+                    turnKey: "u-\(lastUserInputStep)",
+                    waitingKey: nil,
+                    waitingReason: nil,
+                    isAuthPrompt: false
+                )
+            }
+
             return AgentSession(
                 id: "sniff-antigravity-\(conversationId.prefix(8))",
                 agentName: "Antigravity",
                 kind: .antigravity,
-                status: .idle,
+                status: resolvedStatus,
                 title: taskTitle,
-                detail: "空闲",
+                detail: detail,
                 updatedAt: modDate,
                 runningStartedAt: nil,
                 appBundleId: "com.google.antigravity",
                 isFromHook: false,
                 turnKey: "u-\(lastUserInputStep)",
-                waitingKey: nil,
-                waitingReason: nil,
-                isAuthPrompt: false
+                waitingKey: resolvedStatus == .waiting ? "w-\(lastStepIndex)" : nil,
+                waitingReason: waitingReason.map { truncateTitle($0, maxLen: 34) },
+                isAuthPrompt: isAuthPrompt
             )
         }
-
-        return AgentSession(
-            id: "sniff-antigravity-\(conversationId.prefix(8))",
-            agentName: "Antigravity",
-            kind: .antigravity,
-            status: resolvedStatus,
-            title: taskTitle,
-            detail: detail,
-            updatedAt: modDate,
-            runningStartedAt: nil,
-            appBundleId: "com.google.antigravity",
-            isFromHook: false,
-            turnKey: "u-\(lastUserInputStep)",
-            waitingKey: resolvedStatus == .waiting ? "w-\(lastStepIndex)" : nil,
-            waitingReason: waitingReason.map { truncateTitle($0, maxLen: 34) },
-            isAuthPrompt: isAuthPrompt
-        )
     }
 
     private nonisolated static func parseCodexSession(
@@ -1126,136 +1148,133 @@ final class AgentMonitorService: ObservableObject {
         modDate: Date,
         now: Date
     ) -> AgentSession? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
+        autoreleasepool {
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? handle.close() }
 
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
-        guard fileSize > 0 else { return nil }
+            let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+            guard fileSize > 0 else { return nil }
 
-        let headLen = Int(min(fileSize, 16_384))
-        try? handle.seek(toOffset: 0)
-        let headData = handle.readData(ofLength: headLen)
-        var firstPrompt = ""
-        if let headStr = String(data: headData, encoding: .utf8) {
-            for line in headStr.components(separatedBy: .newlines) where !line.isEmpty {
+            let headLimit: UInt64 = 16_384
+            let headLen = Int(min(fileSize, headLimit))
+            try? handle.seek(toOffset: 0)
+            let headData = handle.readData(ofLength: headLen)
+            var firstPrompt = ""
+            for line in decodeHeadLines(headData, isTruncated: fileSize > headLimit) where !line.isEmpty {
                 if let p = extractCodexUserMessage(from: line) {
                     firstPrompt = p
                     break
                 }
             }
-        }
 
-        let tailWindow: UInt64 = 131_072
-        let tailOffset: UInt64 = fileSize > tailWindow ? fileSize - tailWindow : 0
-        try? handle.seek(toOffset: tailOffset)
-        let tailData = handle.readDataToEndOfFile()
-        let tailStr = String(data: tailData, encoding: .utf8) ?? ""
-        var rawLines = tailStr.components(separatedBy: .newlines)
-        if tailOffset > 0 && !rawLines.isEmpty {
-            rawLines.removeFirst()
-        }
+            let tailWindow: UInt64 = 131_072
+            let tailOffset: UInt64 = fileSize > tailWindow ? fileSize - tailWindow : 0
+            try? handle.seek(toOffset: tailOffset)
+            let tailData = handle.readDataToEndOfFile()
+            let rawLines = decodeTailLines(tailData, isTruncated: tailOffset > 0)
 
-        var lastPrompt = ""
-        var promptCount = 0
-        var isTurnActive = false
-        var sawTaskComplete = false
-        var lastTurnId: String?
-        var lastApprovalReason: String?
-        var waitingIndex = 0
+            var lastPrompt = ""
+            var promptCount = 0
+            var isTurnActive = false
+            var sawTaskComplete = false
+            var lastTurnId: String?
+            var lastApprovalReason: String?
+            var waitingIndex = 0
 
-        for (i, line) in rawLines.enumerated() where !line.isEmpty {
-            if let p = extractCodexUserMessage(from: line) {
-                promptCount += 1
-                lastPrompt = p
-                isTurnActive = true
-                sawTaskComplete = false
-                lastApprovalReason = nil
+            for (i, line) in rawLines.enumerated() where !line.isEmpty {
+                if let p = extractCodexUserMessage(from: line) {
+                    promptCount += 1
+                    lastPrompt = p
+                    isTurnActive = true
+                    sawTaskComplete = false
+                    lastApprovalReason = nil
+                }
+                guard let lineData = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
+                else { continue }
+
+                let topType = obj["type"] as? String ?? ""
+                let payload = obj["payload"] as? [String: Any]
+                let payloadType = (payload?["type"] as? String) ?? topType
+                if let tid = (payload?["turn_id"] as? String) ?? (payload?["root_turn_id"] as? String), !tid.isEmpty {
+                    lastTurnId = tid
+                }
+
+                if payloadType == "exec_approval_request" || payloadType == "apply_patch_approval_request" {
+                    waitingIndex = i
+                    let cmd = payload?["command"] as? [String]
+                    let cmdText = cmd?.joined(separator: " ") ?? (payloadType == "apply_patch_approval_request" ? "修改文件" : "执行命令")
+                    lastApprovalReason = cmdText
+                    isTurnActive = true
+                } else if payloadType == "task_complete" || payloadType == "turn_aborted" {
+                    isTurnActive = false
+                    sawTaskComplete = true
+                    lastApprovalReason = nil
+                } else if topType == "turn_context"
+                    || payloadType == "task_started"
+                    || payloadType == "item_started"
+                    || payloadType == "function_call"
+                    || payloadType == "custom_tool_call"
+                    || payloadType == "function_call_output"
+                    || payloadType == "custom_tool_call_output"
+                    || payloadType == "reasoning"
+                {
+                    isTurnActive = true
+                    sawTaskComplete = false
+                }
             }
-            guard let lineData = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
-            else { continue }
 
-            let topType = obj["type"] as? String ?? ""
-            let payload = obj["payload"] as? [String: Any]
-            let payloadType = (payload?["type"] as? String) ?? topType
-            if let tid = (payload?["turn_id"] as? String) ?? (payload?["root_turn_id"] as? String), !tid.isEmpty {
-                lastTurnId = tid
+            let taskTitle: String = {
+                if lastPrompt.count >= 4 { return truncateTitle(lastPrompt, maxLen: 26) }
+                if !firstPrompt.isEmpty { return truncateTitle(firstPrompt, maxLen: 26) }
+                return "Codex 会话"
+            }()
+
+            let age = max(0, now.timeIntervalSince(modDate))
+            let status: AgentStatus
+            var detail = "工作中"
+            var waitingReason: String?
+            var isAuthPrompt = false
+
+            if let reason = lastApprovalReason, age < 600 {
+                status = .waiting
+                detail = "需要授权"
+                waitingReason = truncateTitle("\(taskTitle)：\(reason)", maxLen: 34)
+                isAuthPrompt = true
+            } else if isTurnActive && age < 300 {
+                status = .running
+                detail = "工作中"
+            } else if sawTaskComplete {
+                status = .done
+                detail = "任务已完成"
+            } else if age < 25 {
+                status = .running
+                detail = "工作中"
+            } else {
+                status = .idle
+                detail = "空闲"
             }
 
-            if payloadType == "exec_approval_request" || payloadType == "apply_patch_approval_request" {
-                waitingIndex = i
-                let cmd = payload?["command"] as? [String]
-                let cmdText = cmd?.joined(separator: " ") ?? (payloadType == "apply_patch_approval_request" ? "修改文件" : "执行命令")
-                lastApprovalReason = cmdText
-                isTurnActive = true
-            } else if payloadType == "task_complete" || payloadType == "turn_aborted" {
-                isTurnActive = false
-                sawTaskComplete = true
-                lastApprovalReason = nil
-            } else if topType == "turn_context"
-                || payloadType == "task_started"
-                || payloadType == "item_started"
-                || payloadType == "function_call"
-                || payloadType == "custom_tool_call"
-                || payloadType == "function_call_output"
-                || payloadType == "custom_tool_call_output"
-                || payloadType == "reasoning"
-            {
-                isTurnActive = true
-                sawTaskComplete = false
-            }
+            let sessionSuffix = String(name.suffix(12))
+            let turnKey = lastTurnId.map { "codex-\($0)" } ?? "codex-u-\(promptCount)"
+
+            return AgentSession(
+                id: "sniff-codex-\(sessionSuffix)",
+                agentName: "Codex",
+                kind: .codex,
+                status: status,
+                title: taskTitle,
+                detail: detail,
+                updatedAt: modDate,
+                runningStartedAt: nil,
+                appBundleId: nil,
+                isFromHook: false,
+                turnKey: turnKey,
+                waitingKey: status == .waiting ? "codex-w-\(waitingIndex)" : nil,
+                waitingReason: waitingReason,
+                isAuthPrompt: isAuthPrompt
+            )
         }
-
-        let taskTitle: String = {
-            if lastPrompt.count >= 4 { return truncateTitle(lastPrompt, maxLen: 26) }
-            if !firstPrompt.isEmpty { return truncateTitle(firstPrompt, maxLen: 26) }
-            return "Codex 会话"
-        }()
-
-        let age = max(0, now.timeIntervalSince(modDate))
-        let status: AgentStatus
-        var detail = "工作中"
-        var waitingReason: String?
-        var isAuthPrompt = false
-
-        if let reason = lastApprovalReason, age < 600 {
-            status = .waiting
-            detail = "需要授权"
-            waitingReason = truncateTitle("\(taskTitle)：\(reason)", maxLen: 34)
-            isAuthPrompt = true
-        } else if isTurnActive && age < 300 {
-            status = .running
-            detail = "工作中"
-        } else if sawTaskComplete {
-            status = .done
-            detail = "任务已完成"
-        } else if age < 25 {
-            status = .running
-            detail = "工作中"
-        } else {
-            status = .idle
-            detail = "空闲"
-        }
-
-        let sessionSuffix = String(name.suffix(12))
-        let turnKey = lastTurnId.map { "codex-\($0)" } ?? "codex-u-\(promptCount)"
-
-        return AgentSession(
-            id: "sniff-codex-\(sessionSuffix)",
-            agentName: "Codex",
-            kind: .codex,
-            status: status,
-            title: taskTitle,
-            detail: detail,
-            updatedAt: modDate,
-            runningStartedAt: nil,
-            appBundleId: nil,
-            isFromHook: false,
-            turnKey: turnKey,
-            waitingKey: status == .waiting ? "codex-w-\(waitingIndex)" : nil,
-            waitingReason: waitingReason,
-            isAuthPrompt: isAuthPrompt
-        )
     }
 
     private nonisolated static func extractCodexUserMessage(from line: String) -> String? {
@@ -1288,6 +1307,29 @@ final class AgentMonitorService: ObservableObject {
             }
         }
         return nil
+    }
+
+    private nonisolated static func decodeHeadLines(_ data: Data, isTruncated: Bool) -> [String] {
+        let slice: Data
+        if isTruncated, let lastNL = data.lastIndex(of: 0x0A) {
+            slice = data.subdata(in: 0..<lastNL)
+        } else {
+            slice = data
+        }
+        return String(decoding: slice, as: UTF8.self).components(separatedBy: .newlines)
+    }
+
+    private nonisolated static func decodeTailLines(_ data: Data, isTruncated: Bool) -> [String] {
+        let slice: Data
+        if isTruncated {
+            guard let firstNL = data.firstIndex(of: 0x0A), firstNL + 1 < data.endIndex else {
+                return []
+            }
+            slice = data.subdata(in: (firstNL + 1)..<data.endIndex)
+        } else {
+            slice = data
+        }
+        return String(decoding: slice, as: UTF8.self).components(separatedBy: .newlines)
     }
 
     private nonisolated static func cleanUserRequestTitle(_ raw: String) -> String {

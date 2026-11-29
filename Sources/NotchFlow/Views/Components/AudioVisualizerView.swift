@@ -12,7 +12,7 @@ struct AudioVisualizerView: View {
     private let basePhases: [Double] = [0.4, 1.5, 2.7, 0.9, 2.1, 3.2]
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.14, paused: !isPlaying)) { timeline in
+        TimelineView(.animation(minimumInterval: 0.18, paused: !isPlaying)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             HStack(alignment: .center, spacing: spacing) {
                 ForEach(0..<barCount, id: \.self) { index in

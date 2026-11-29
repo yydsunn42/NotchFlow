@@ -30,7 +30,8 @@ final class ClipboardService: ObservableObject {
 
     private var lastChangeCount: Int
     private var pollTimer: Timer?
-    private let maxUnpinnedCount = 40
+    private let maxUnpinnedCount = 24
+    private var iconCache: [String: NSImage] = [:]
 
     init() {
         lastChangeCount = NSPasteboard.general.changeCount
@@ -142,11 +143,28 @@ final class ClipboardService: ObservableObject {
         insertSorted(entry)
     }
 
+    private func cachedAppIcon(for app: NSRunningApplication?) -> NSImage? {
+        guard let app else { return nil }
+        let key = app.bundleIdentifier ?? app.localizedName ?? ""
+        if !key.isEmpty, let cached = iconCache[key] {
+            return cached
+        }
+        guard let rawIcon = app.icon else { return nil }
+        let small = downsample(image: rawIcon, maxDimension: 32)
+        if !key.isEmpty {
+            if iconCache.count >= 32 {
+                iconCache.removeAll()
+            }
+            iconCache[key] = small
+        }
+        return small
+    }
+
     private func readCurrentPasteboard(includeSourceApp: Bool) -> ClipboardEntry? {
         let pb = NSPasteboard.general
         let frontApp = includeSourceApp ? NSWorkspace.shared.frontmostApplication : nil
         let appName = frontApp?.localizedName
-        let appIcon = frontApp?.icon
+        let appIcon = cachedAppIcon(for: frontApp)
 
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [
             .urlReadingFileURLsOnly: true
@@ -171,7 +189,7 @@ final class ClipboardService: ObservableObject {
         if let rawText = pb.string(forType: .string) {
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
-            let clippedFull = String(rawText.prefix(100_000))
+            let clippedFull = String(rawText.prefix(40_000))
             let singleLine = trimmed
                 .replacingOccurrences(of: "\r\n", with: " ")
                 .replacingOccurrences(of: "\n", with: " ")
@@ -196,7 +214,7 @@ final class ClipboardService: ObservableObject {
         if let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
            let img = images.first
         {
-            let thumb = downsample(image: img, maxDimension: 320)
+            let thumb = downsample(image: img, maxDimension: 240)
             let dims = "\(Int(img.size.width))×\(Int(img.size.height))"
             let fp = "img|\(dims)|\(thumb.tiffRepresentation?.prefix(256).hashValue ?? 0)"
             return ClipboardEntry(
