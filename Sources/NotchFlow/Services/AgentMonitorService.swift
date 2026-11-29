@@ -76,7 +76,7 @@ struct AgentSession: Identifiable, Sendable {
 private struct CachedLogEntry: Sendable {
     let modDate: Date
     let fileSize: UInt64
-    let session: AgentSession
+    let session: AgentSession?
     let needsAgeReeval: Bool
 }
 
@@ -822,7 +822,9 @@ final class AgentMonitorService: ObservableObject {
                     let shouldReeval = cached.needsAgeReeval && (age < 8.0 || age >= 295.0)
                     if !shouldReeval {
                         updatedCache[cacheKey] = cached
-                        found.append(cached.session)
+                        if let s = cached.session {
+                            found.append(s)
+                        }
                         continue
                     }
                 }
@@ -840,11 +842,18 @@ final class AgentMonitorService: ObservableObject {
                         needsAgeReeval: needsReeval
                     )
                     found.append(session)
+                } else {
+                    updatedCache[cacheKey] = CachedLogEntry(
+                        modDate: entry.modDate,
+                        fileSize: entry.fileSize,
+                        session: nil,
+                        needsAgeReeval: false
+                    )
                 }
             }
         }
 
-        // 2. Sniff recent Codex CLI sessions (only top recent YYYY/MM/DD dirs, up to 6 concurrent sessions)
+        // 2. Sniff recent Codex CLI sessions (only top recent YYYY/MM/DD dirs, up to 6 real user sessions)
         let codexDir = home.appendingPathComponent(".codex/sessions")
         if fm.fileExists(atPath: codexDir.path) {
             let searchDirs = recentCodexSessionDirectories(under: codexDir, fm: fm)
@@ -873,17 +882,26 @@ final class AgentMonitorService: ObservableObject {
                 }
             }
             recentCodex.sort { $0.modDate > $1.modDate }
-            for entry in recentCodex.prefix(6) {
+            var codexCollected = 0
+            for entry in recentCodex.prefix(14) {
+                if codexCollected >= 6 { break }
                 let cacheKey = "codex:\(entry.url.path)"
                 let age = max(0, now.timeIntervalSince(entry.modDate))
                 if let cached = cache[cacheKey],
                    cached.modDate == entry.modDate,
                    cached.fileSize == entry.fileSize
                 {
+                    if cached.session == nil {
+                        updatedCache[cacheKey] = cached
+                        continue
+                    }
                     let shouldReeval = cached.needsAgeReeval && (age < 26.0 || age >= 295.0)
                     if !shouldReeval {
                         updatedCache[cacheKey] = cached
-                        found.append(cached.session)
+                        if let s = cached.session {
+                            found.append(s)
+                            codexCollected += 1
+                        }
                         continue
                     }
                 }
@@ -901,6 +919,14 @@ final class AgentMonitorService: ObservableObject {
                         needsAgeReeval: needsReeval
                     )
                     found.append(session)
+                    codexCollected += 1
+                } else {
+                    updatedCache[cacheKey] = CachedLogEntry(
+                        modDate: entry.modDate,
+                        fileSize: entry.fileSize,
+                        session: nil,
+                        needsAgeReeval: false
+                    )
                 }
             }
         }
@@ -971,9 +997,15 @@ final class AgentMonitorService: ObservableObject {
             for line in decodeHeadLines(headData, isTruncated: fileSize > headLimit) where !line.isEmpty {
                 guard let lineData = line.data(using: .utf8),
                       let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                      (obj["type"] as? String) == "USER_INPUT",
-                      let content = obj["content"] as? String
+                      (obj["type"] as? String) == "USER_INPUT"
                 else { continue }
+                if let src = obj["source"] as? String {
+                    let upper = src.uppercased()
+                    if upper.contains("SUBAGENT") && upper != "USER_EXPLICIT" {
+                        return nil
+                    }
+                }
+                guard let content = obj["content"] as? String else { continue }
                 let cleaned = cleanUserRequestTitle(content)
                 if !cleaned.isEmpty {
                     firstUserInputText = cleaned
@@ -1161,9 +1193,27 @@ final class AgentMonitorService: ObservableObject {
             let headData = handle.readData(ofLength: headLen)
             var firstPrompt = ""
             for line in decodeHeadLines(headData, isTruncated: fileSize > headLimit) where !line.isEmpty {
-                if let p = extractCodexUserMessage(from: line) {
+                if let lineData = line.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                   (obj["type"] as? String) == "session_meta",
+                   let payload = obj["payload"] as? [String: Any]
+                {
+                    // Subagent/guardian/memory threads use a dictionary source or subagent marker; skip them.
+                    if payload["source"] is [String: Any] {
+                        return nil
+                    }
+                    if let srcStr = payload["source"] as? String {
+                        let lower = srcStr.lowercased()
+                        if lower.contains("subagent") || lower.contains("guardian") || lower.contains("memory") {
+                            return nil
+                        }
+                    }
+                }
+                if firstPrompt.isEmpty, let p = extractCodexUserMessage(from: line) {
+                    if p.hasPrefix("The following is the Codex") {
+                        return nil
+                    }
                     firstPrompt = p
-                    break
                 }
             }
 
@@ -1222,6 +1272,10 @@ final class AgentMonitorService: ObservableObject {
                     isTurnActive = true
                     sawTaskComplete = false
                 }
+            }
+
+            if lastPrompt.hasPrefix("The following is the Codex") || firstPrompt.hasPrefix("The following is the Codex") {
+                return nil
             }
 
             let taskTitle: String = {
