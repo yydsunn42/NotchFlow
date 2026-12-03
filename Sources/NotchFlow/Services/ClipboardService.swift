@@ -28,6 +28,14 @@ final class ClipboardService: ObservableObject {
     @Published var searchQuery: String = ""
     @Published private(set) var recentlyCopiedID: UUID?
 
+    @Published var isPaused = UserDefaults.standard.bool(forKey: "clipboardPaused") {
+        didSet {
+            UserDefaults.standard.set(isPaused, forKey: "clipboardPaused")
+            lastChangeCount = NSPasteboard.general.changeCount
+            if isPaused { stop() } else { start() }
+        }
+    }
+
     private var lastChangeCount: Int
     private var pollTimer: Timer?
     private let maxUnpinnedCount = 24
@@ -35,18 +43,19 @@ final class ClipboardService: ObservableObject {
 
     init() {
         lastChangeCount = NSPasteboard.general.changeCount
+        guard !isPaused else { return }
         captureInitialIfPresent()
         start()
     }
 
     func start() {
         guard pollTimer == nil else { return }
-        let t = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.checkPasteboard()
             }
         }
-        t.tolerance = 0.3
+        t.tolerance = 0.4
         RunLoop.main.add(t, forMode: .common)
         pollTimer = t
     }
@@ -137,7 +146,7 @@ final class ClipboardService: ObservableObject {
 
     private func checkPasteboard() {
         let currentCount = NSPasteboard.general.changeCount
-        guard currentCount != lastChangeCount else { return }
+        guard !isPaused, currentCount != lastChangeCount else { return }
         lastChangeCount = currentCount
         guard let entry = readCurrentPasteboard(includeSourceApp: true) else { return }
         insertSorted(entry)
@@ -162,6 +171,8 @@ final class ClipboardService: ObservableObject {
 
     private func readCurrentPasteboard(includeSourceApp: Bool) -> ClipboardEntry? {
         let pb = NSPasteboard.general
+        let excludedTypes = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"]
+        guard !excludedTypes.contains(where: { pb.types?.contains(NSPasteboard.PasteboardType($0)) == true }) else { return nil }
         let frontApp = includeSourceApp ? NSWorkspace.shared.frontmostApplication : nil
         let appName = frontApp?.localizedName
         let appIcon = cachedAppIcon(for: frontApp)

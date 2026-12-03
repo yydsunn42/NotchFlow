@@ -28,9 +28,13 @@ struct NotchRootView: View {
 
     private var currentHeight: CGFloat {
         if appState.isExpanded {
-            return geometry.expandedSize.height
+            return geometry.expandedSize.height + hudHeight
         }
-        return geometry.closedHeight + (hasDropDownAlert ? geometry.alertExtraHeight : 0)
+        return geometry.closedHeight + (hasDropDownAlert ? geometry.alertExtraHeight : 0) + hudHeight
+    }
+
+    private var hudHeight: CGFloat {
+        appState.systemHUD.activeHUD != nil && !(appState.isExpanded && appState.activeTab == .mixer) ? 26 : 0
     }
 
     private var activeTopRadius: CGFloat {
@@ -56,14 +60,22 @@ struct NotchRootView: View {
                 shape
                     .fill(Color.black)
 
-                if appState.isExpanded {
-                    expandedContent
-                        .padding(.horizontal, geometry.expandedTopCornerRadius + 2)
-                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-                } else {
-                    compactStack
-                        .padding(.horizontal, geometry.compactTopCornerRadius)
-                        .transition(.opacity)
+                VStack(spacing: 0) {
+                    if appState.isExpanded {
+                        expandedContent
+                            .frame(height: geometry.expandedSize.height)
+                            .padding(.horizontal, geometry.expandedTopCornerRadius + 2)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                    } else {
+                        compactStack
+                            .padding(.horizontal, geometry.compactTopCornerRadius)
+                            .transition(.opacity)
+                    }
+                    if hudHeight > 0, let hud = appState.systemHUD.activeHUD {
+                        hudRow(hud)
+                            .frame(height: hudHeight)
+                            .allowsHitTesting(false)
+                    }
                 }
             }
             .frame(width: currentWidth, height: currentHeight, alignment: .top)
@@ -107,6 +119,22 @@ struct NotchRootView: View {
         .onTapGesture {
             appState.isExpanded = true
         }
+    }
+
+    private func hudRow(_ hud: ActiveHUD) -> some View {
+        let value = hud.isMuted ? 0 : min(max(hud.value, 0), 1)
+        let label = hud.kind == .brightness ? "亮度" : (hud.isMuted ? "静音" : "音量")
+        return HStack(spacing: 6) {
+            Image(systemName: hudIconName(hud)).foregroundStyle(hudColor(hud))
+            Text(label)
+            ProgressView(value: value).progressViewStyle(.linear).tint(hudColor(hud))
+                .frame(maxWidth: 72)
+            Text("\(Int((value * 100).rounded()))%").monospacedDigit()
+        }
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 10)
+        .accessibilityElement(children: .combine)
     }
 
     private func dropDownAlertBar(_ alert: NotchAlert) -> some View {
@@ -163,18 +191,7 @@ struct NotchRootView: View {
 
     @ViewBuilder
     private var leftCompactWing: some View {
-        if let hud = appState.systemHUD.activeHUD {
-            HStack(spacing: 5) {
-                Image(systemName: hudIconName(hud))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(hudColor(hud))
-                Text(hud.kind == .volume ? (hud.isMuted ? "静音" : "音量") : "亮度")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 8)
-        } else if let agent = activeRunningOrWaitingAgent {
+        if let agent = activeRunningOrWaitingAgent {
             // Left wing: single Agent orb with clean outer/inner breathing room
             WorkingAgentBadgeView(kind: agent.kind, status: agent.status, size: 22)
                 .frame(maxWidth: .infinity, alignment: .center)
@@ -223,28 +240,7 @@ struct NotchRootView: View {
 
     @ViewBuilder
     private var rightCompactWing: some View {
-        if let hud = appState.systemHUD.activeHUD {
-            let frac = hud.isMuted ? 0.0 : min(max(hud.value, 0), 1)
-            HStack(spacing: 6) {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(0.22))
-                        Capsule(style: .continuous)
-                            .fill(hudColor(hud))
-                            .frame(width: max(4, geo.size.width * frac))
-                    }
-                }
-                .frame(width: 48, height: 6)
-
-                Text("\(Int(round(frac * 100)))%")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .frame(width: 32, alignment: .trailing)
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.trailing, 9)
-        } else if let agent = activeRunningOrWaitingAgent {
+        if let agent = activeRunningOrWaitingAgent {
             // Right wing: Coffee -> Music Wave -> Pomodoro Countdown -> Agent Status
             HStack(spacing: 5) {
                 if appState.keepAwake.isActive {

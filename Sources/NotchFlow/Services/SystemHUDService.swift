@@ -26,15 +26,31 @@ final class SystemHUDService: ObservableObject {
     @Published private(set) var screenBrightness: Double = 0.7
     @Published private(set) var supportsBrightness: Bool = false
     @Published private(set) var isEventTapActive: Bool = false
-    @Published var interceptSystemHUD: Bool = true {
+    @Published var interceptSystemHUD = UserDefaults.standard.object(forKey: "interceptSystemHUD") as? Bool ?? true {
         didSet {
-            interceptFlag = interceptSystemHUD
+            UserDefaults.standard.set(interceptSystemHUD, forKey: "interceptSystemHUD")
+            if !interceptSystemHUD { activeHUD = nil }
         }
     }
 
-    var suppressHUD: Bool = false
+    var isMixerVisible = false {
+        didSet {
+            guard oldValue != isMixerVisible else { return }
+            brightnessTimer?.invalidate()
+            brightnessTimer = nil
+            if isMixerVisible {
+                activeHUD = nil
+                refreshBrightness()
+                let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.refreshBrightness() }
+                }
+                timer.tolerance = 0.1
+                brightnessTimer = timer
+            }
+        }
+    }
 
-    nonisolated(unsafe) fileprivate var interceptFlag: Bool = true
+    private var handledKeys = Set<Int32>()
     nonisolated(unsafe) fileprivate var eventTap: CFMachPort?
     private var eventTapSource: CFRunLoopSource?
     private var tapRetryTimer: Timer?
@@ -43,8 +59,7 @@ final class SystemHUDService: ObservableObject {
     private var defaultDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
     private var muteListenerBlock: AudioObjectPropertyListenerBlock?
-    private var brightnessFallbackTimer: Timer?
-    private var lastSampledBrightness: Double = 0.7
+    private var brightnessTimer: Timer?
     private var dismissTask: Task<Void, Never>?
 
     private var displayServicesHandle: UnsafeMutableRawPointer?
@@ -55,20 +70,19 @@ final class SystemHUDService: ObservableObject {
 
     init() {
         loadDisplayServices()
-        refreshSystemVolume(showHUD: false)
+        refreshSystemVolume()
         refreshBrightness()
         installAudioListeners()
         installMediaKeyEventTap()
         startTapRetryIfNeeded()
-        startBrightnessFallbackWatcherIfNeeded()
     }
 
     func stop() {
         dismissTask?.cancel()
         tapRetryTimer?.invalidate()
         tapRetryTimer = nil
-        brightnessFallbackTimer?.invalidate()
-        brightnessFallbackTimer = nil
+        brightnessTimer?.invalidate()
+        brightnessTimer = nil
         removeMediaKeyEventTap()
         removeDeviceAudioListeners()
         if let block = defaultDeviceListenerBlock {
@@ -93,64 +107,51 @@ final class SystemHUDService: ObservableObject {
 
     // MARK: - Public Controls
 
-    func setSystemVolume(_ newValue: Double) {
-        let clamped = min(max(newValue, 0), 1)
-        let deviceID = resolveDefaultOutputDevice()
-        guard deviceID != kAudioObjectUnknown else { return }
-
-        var vol = Float32(clamped)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let size = UInt32(MemoryLayout<Float32>.size)
-        if AudioObjectHasProperty(deviceID, &addr) {
-            AudioObjectSetPropertyData(deviceID, &addr, 0, nil, size, &vol)
-        } else {
-            for ch: UInt32 in [1, 2] {
-                var chAddr = AudioObjectPropertyAddress(
-                    mSelector: kAudioDevicePropertyVolumeScalar,
-                    mScope: kAudioDevicePropertyScopeOutput,
-                    mElement: ch
-                )
-                if AudioObjectHasProperty(deviceID, &chAddr) {
-                    AudioObjectSetPropertyData(deviceID, &chAddr, 0, nil, size, &vol)
-                }
-            }
+    @discardableResult
+    func setSystemVolume(_ newValue: Double) -> Bool {
+        let device = resolveDefaultOutputDevice()
+        guard device != kAudioObjectUnknown else { return false }
+        var value = Float32(min(max(newValue, 0), 1))
+        let size = UInt32(MemoryLayout.size(ofValue: value))
+        func write(_ selector: AudioObjectPropertySelector, element: UInt32) -> Bool {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioDevicePropertyScopeOutput, mElement: element)
+            return AudioObjectSetPropertyData(device, &address, 0, nil, size, &value) == noErr
         }
-        systemVolume = clamped
-        if clamped > 0.005 && isSystemMuted {
-            setSystemMuted(false)
+        if !write(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, element: kAudioObjectPropertyElementMain) {
+            let left = write(kAudioDevicePropertyVolumeScalar, element: 1)
+            let right = write(kAudioDevicePropertyVolumeScalar, element: 2)
+            guard left || right else { return false }
         }
+        if value > 0.005 && isSystemMuted { setSystemMuted(false) }
+        refreshSystemVolume()
+        return true
     }
 
-    func toggleSystemMute() {
+    @discardableResult
+    func toggleSystemMute() -> Bool {
         setSystemMuted(!isSystemMuted)
     }
 
-    func setSystemMuted(_ muted: Bool) {
-        let deviceID = resolveDefaultOutputDevice()
-        guard deviceID != kAudioObjectUnknown else { return }
-        var muteVal: UInt32 = muted ? 1 : 0
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectHasProperty(deviceID, &addr) {
-            AudioObjectSetPropertyData(deviceID, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &muteVal)
-        }
-        isSystemMuted = muted
+    @discardableResult
+    func setSystemMuted(_ muted: Bool) -> Bool {
+        let device = resolveDefaultOutputDevice()
+        guard device != kAudioObjectUnknown else { return false }
+        var value: UInt32 = muted ? 1 : 0
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectSetPropertyData(device, &address, 0, nil, UInt32(MemoryLayout.size(ofValue: value)), &value) == noErr else { return false }
+        refreshSystemVolume()
+        return true
     }
 
-    func setScreenBrightness(_ newValue: Double) {
-        guard let setFn = setBrightnessFn else { return }
-        let clamped = Float(min(max(newValue, 0.02), 1.0))
-        let res = setFn(CGMainDisplayID(), clamped)
-        if res == 0 {
-            screenBrightness = Double(clamped)
-        }
+    @discardableResult
+    func setScreenBrightness(_ newValue: Double) -> Bool {
+        guard let setFn = setBrightnessFn, let getFn = getBrightnessFn else { return false }
+        let display = CGMainDisplayID()
+        var value: Float = 0
+        guard getFn(display, &value) == 0,
+              setFn(display, Float(min(max(newValue, 0.02), 1))) == 0 else { return false }
+        refreshBrightness()
+        return true
     }
 
     func openAccessibilitySettings() {
@@ -179,7 +180,7 @@ final class SystemHUDService: ObservableObject {
                 return Unmanaged.passUnretained(cgEvent)
             }
 
-            guard service.interceptFlag, type.rawValue == 14 else {
+            guard type.rawValue == 14 else {
                 return Unmanaged.passUnretained(cgEvent)
             }
 
@@ -200,13 +201,19 @@ final class SystemHUDService: ObservableObject {
                 return Unmanaged.passUnretained(cgEvent)
             }
 
-            if keyState == 0x0A {
-                DispatchQueue.main.async {
-                    service.handleHardwareOSDKey(keyCode: keyCode, fineStep: fineStep)
+            // The event source is installed on the main run loop. Return the original
+            // event to macOS when the current output does not accept the operation.
+            let handled = MainActor.assumeIsolated {
+                if keyState == 0x0B { return service.handledKeys.remove(keyCode) != nil }
+                guard service.interceptSystemHUD, keyState == 0x0A,
+                      service.handleHardwareOSDKey(keyCode: keyCode, fineStep: fineStep) else {
+                    service.handledKeys.remove(keyCode)
+                    return false
                 }
+                service.handledKeys.insert(keyCode)
+                return true
             }
-            // Suppress stock macOS HUD by swallowing both key-down (0x0A) and key-up (0x0B)
-            return nil
+            return handled ? nil : Unmanaged.passUnretained(cgEvent)
         }
 
         let createdTap = CGEvent.tapCreate(
@@ -236,8 +243,6 @@ final class SystemHUDService: ObservableObject {
         eventTap = tap
         eventTapSource = source
         isEventTapActive = true
-        brightnessFallbackTimer?.invalidate()
-        brightnessFallbackTimer = nil
     }
 
     private func removeMediaKeyEventTap() {
@@ -278,45 +283,32 @@ final class SystemHUDService: ObservableObject {
         tapRetryTimer = t
     }
 
-    private func handleHardwareOSDKey(keyCode: Int32, fineStep: Bool) {
+    private func handleHardwareOSDKey(keyCode: Int32, fineStep: Bool) -> Bool {
         let step = fineStep ? (1.0 / 64.0) : (1.0 / 16.0)
-
         switch keyCode {
-        case 0: // Volume Up
-            refreshSystemVolume(showHUD: false)
-            let next = isSystemMuted ? max(systemVolume, step) : min(1.0, systemVolume + step)
-            setSystemVolume(next)
-            presentHUD(kind: .volume, value: next, isMuted: false)
-        case 1: // Volume Down
-            refreshSystemVolume(showHUD: false)
-            let next = max(0.0, systemVolume - step)
-            setSystemVolume(next)
-            if next <= 0.005 {
-                setSystemMuted(true)
-                presentHUD(kind: .volume, value: 0.0, isMuted: true)
-            } else {
-                presentHUD(kind: .volume, value: next, isMuted: false)
+        case 0, 1, 7:
+            guard refreshSystemVolume() else { return false }
+            switch keyCode {
+            case 0:
+                let next = isSystemMuted ? max(systemVolume, step) : systemVolume + step
+                guard setSystemVolume(next) else { return false }
+            case 1:
+                let next = max(0, systemVolume - step)
+                guard setSystemVolume(next) else { return false }
+                if next <= 0.005 { setSystemMuted(true) }
+            default:
+                guard toggleSystemMute() else { return false }
             }
-        case 7: // Mute toggle
-            refreshSystemVolume(showHUD: false)
-            toggleSystemMute()
-            presentHUD(kind: .volume, value: isSystemMuted ? 0.0 : systemVolume, isMuted: isSystemMuted)
-        case 2: // Brightness Up
+            presentHUD(kind: .volume, value: systemVolume, isMuted: isSystemMuted)
+        case 2, 3:
             refreshBrightness()
-            let next = min(1.0, screenBrightness + step)
-            setScreenBrightness(next)
-            presentHUD(kind: .brightness, value: next, isMuted: false)
-        case 3: // Brightness Down
-            refreshBrightness()
-            let next = max(0.02, screenBrightness - step)
-            setScreenBrightness(next)
-            presentHUD(kind: .brightness, value: next, isMuted: false)
+            guard setScreenBrightness(screenBrightness + (keyCode == 2 ? step : -step)) else { return false }
+            presentHUD(kind: .brightness, value: screenBrightness, isMuted: false)
         default:
-            break
+            return false
         }
+        return true
     }
-
-    // MARK: - CoreAudio Volume Listeners (Only fallback if EventTap inactive)
 
     private func resolveDefaultOutputDevice() -> AudioObjectID {
         var deviceID = AudioObjectID(kAudioObjectUnknown)
@@ -339,8 +331,9 @@ final class SystemHUDService: ObservableObject {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
                 self?.reattachDeviceAudioListeners()
+                self?.activeHUD = nil
                 // Never pop HUD merely on audio route switches
-                self?.refreshSystemVolume(showHUD: false)
+                self?.refreshSystemVolume()
             }
         }
         defaultDeviceListenerBlock = block
@@ -371,10 +364,7 @@ final class SystemHUDService: ObservableObject {
         let vBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
                 guard let self else { return }
-                // When CGEventTap is active, keyboard presses already display the HUD;
-                // ignore background CoreAudio micro-adjustments to prevent phantom popups.
-                let fallbackShow = (self.eventTap == nil)
-                self.refreshSystemVolume(showHUD: fallbackShow)
+                self.refreshSystemVolume()
             }
         }
         volumeListenerBlock = vBlock
@@ -390,8 +380,7 @@ final class SystemHUDService: ObservableObject {
         let mBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
                 guard let self else { return }
-                let fallbackShow = (self.eventTap == nil)
-                self.refreshSystemVolume(showHUD: fallbackShow)
+                self.refreshSystemVolume()
             }
         }
         muteListenerBlock = mBlock
@@ -426,29 +415,20 @@ final class SystemHUDService: ObservableObject {
         currentOutputDeviceID = AudioObjectID(kAudioObjectUnknown)
     }
 
-    private func refreshSystemVolume(showHUD: Bool) {
+    @discardableResult
+    private func refreshSystemVolume() -> Bool {
         let deviceID = resolveDefaultOutputDevice()
-        guard deviceID != kAudioObjectUnknown else { return }
+        guard deviceID != kAudioObjectUnknown else { return false }
 
-        var vol: Float32 = Float32(systemVolume)
-        var volSize = UInt32(MemoryLayout<Float32>.size)
-        var volAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectHasProperty(deviceID, &volAddr) {
-            AudioObjectGetPropertyData(deviceID, &volAddr, 0, nil, &volSize, &vol)
-        } else {
-            var chAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyVolumeScalar,
-                mScope: kAudioDevicePropertyScopeOutput,
-                mElement: 1
-            )
-            if AudioObjectHasProperty(deviceID, &chAddr) {
-                AudioObjectGetPropertyData(deviceID, &chAddr, 0, nil, &volSize, &vol)
-            }
+        var vol: Float32 = 0
+        func readVolume(_ selector: AudioObjectPropertySelector, element: UInt32) -> Bool {
+            var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioDevicePropertyScopeOutput, mElement: element)
+            var size = UInt32(MemoryLayout.size(ofValue: vol))
+            return AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &vol) == noErr
         }
+        let hasVolume = readVolume(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, element: kAudioObjectPropertyElementMain)
+            || readVolume(kAudioDevicePropertyVolumeScalar, element: 1)
+            || readVolume(kAudioDevicePropertyVolumeScalar, element: 2)
 
         var muted: UInt32 = 0
         var muteSize = UInt32(MemoryLayout<UInt32>.size)
@@ -457,21 +437,13 @@ final class SystemHUDService: ObservableObject {
             mScope: kAudioDevicePropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
-        if AudioObjectHasProperty(deviceID, &muteAddr) {
-            AudioObjectGetPropertyData(deviceID, &muteAddr, 0, nil, &muteSize, &muted)
+        let hasMute = AudioObjectGetPropertyData(deviceID, &muteAddr, 0, nil, &muteSize, &muted) == noErr
+        if hasVolume { systemVolume = Double(min(max(vol, 0), 1)) }
+        isSystemMuted = hasMute && muted != 0
+        if activeHUD?.kind == .volume {
+            activeHUD = hasVolume ? ActiveHUD(kind: .volume, value: systemVolume, isMuted: isSystemMuted) : nil
         }
-
-        let newVol = Double(min(max(vol, 0), 1))
-        let newMute = (muted != 0)
-        // Require significant change (>= 4%) in fallback mode to eliminate micro-jitter popups
-        let changed = abs(newVol - systemVolume) >= 0.04 || newMute != isSystemMuted
-
-        systemVolume = newVol
-        isSystemMuted = newMute
-
-        if showHUD && changed {
-            presentHUD(kind: .volume, value: newVol, isMuted: newMute)
-        }
+        return hasVolume
     }
 
     // MARK: - Display Brightness
@@ -488,51 +460,21 @@ final class SystemHUDService: ObservableObject {
             setBrightnessFn = unsafeBitCast(setSym, to: SetBrightnessFn.self)
         }
 
-        var testVal: Float = 0
-        if let getFn = getBrightnessFn, getFn(CGMainDisplayID(), &testVal) == 0 {
-            supportsBrightness = true
-            let clamped = Double(min(max(testVal, 0), 1))
-            screenBrightness = clamped
-            lastSampledBrightness = clamped
-        }
-    }
 
-    private func startBrightnessFallbackWatcherIfNeeded() {
-        guard supportsBrightness, eventTap == nil, brightnessFallbackTimer == nil else { return }
-        let t = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.pollBrightnessFallback()
-            }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        brightnessFallbackTimer = t
-    }
-
-    private func pollBrightnessFallback() {
-        guard eventTap == nil, let getFn = getBrightnessFn else { return }
-        var val: Float = 0
-        guard getFn(CGMainDisplayID(), &val) == 0 else { return }
-        let newVal = Double(min(max(val, 0), 1))
-        let delta = abs(newVal - lastSampledBrightness)
-        lastSampledBrightness = newVal
-        screenBrightness = newVal
-        // Ignore < 3.2% ambient-light / True Tone drift; catch ~6.25% manual F1/F2 key steps
-        if delta >= 0.032 {
-            presentHUD(kind: .brightness, value: newVal, isMuted: false)
-        }
     }
 
     private func refreshBrightness() {
-        guard let getFn = getBrightnessFn else { return }
-        var val: Float = 0
-        guard getFn(CGMainDisplayID(), &val) == 0 else { return }
-        let clamped = Double(min(max(val, 0), 1))
-        screenBrightness = clamped
-        lastSampledBrightness = clamped
+        var value: Float = 0
+        let available = getBrightnessFn?(CGMainDisplayID(), &value) == 0 && setBrightnessFn != nil
+        if supportsBrightness != available { supportsBrightness = available }
+        if available {
+            let measured = Double(min(max(value, 0), 1))
+            if measured != screenBrightness { screenBrightness = measured }
+        }
     }
 
     private func presentHUD(kind: HUDKind, value: Double, isMuted: Bool) {
-        guard !suppressHUD else { return }
+        guard !isMixerVisible else { return }
         activeHUD = ActiveHUD(kind: kind, value: value, isMuted: isMuted)
         dismissTask?.cancel()
         dismissTask = Task { @MainActor [weak self] in

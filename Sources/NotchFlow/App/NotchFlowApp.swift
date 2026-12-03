@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import SwiftUI
 
 @main
@@ -14,16 +13,17 @@ struct NotchFlowMain {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var appState: AppState!
     private var windowController: NotchWindowController!
     private var statusItem: NSStatusItem!
-    private var cancellables = Set<AnyCancellable>()
 
     private weak var expandMenuItem: NSMenuItem?
     private weak var pinMenuItem: NSMenuItem?
     private weak var keepAwakeMenuItem: NSMenuItem?
     private weak var hudInterceptMenuItem: NSMenuItem?
+    private weak var clipboardPauseMenuItem: NSMenuItem?
+    private weak var onlineMetadataMenuItem: NSMenuItem?
     private weak var neteaseOnlyMenuItem: NSMenuItem?
     private weak var launchAtLoginMenuItem: NSMenuItem?
 
@@ -42,7 +42,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowController = NotchWindowController(appState: appState)
         setupStatusItem()
         setupGlobalShortcuts()
-        observeStateForMenu()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -91,6 +90,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(hudItem)
         self.hudInterceptMenuItem = hudItem
 
+        let clipboardPause = NSMenuItem(title: "暂停剪贴板记录", action: #selector(toggleClipboardPause), keyEquivalent: "")
+        clipboardPause.target = self
+        menu.addItem(clipboardPause)
+        clipboardPauseMenuItem = clipboardPause
+
+        let onlineMetadata = NSMenuItem(title: "联网获取歌词与封面", action: #selector(toggleOnlineMetadata), keyEquivalent: "")
+        onlineMetadata.target = self
+        menu.addItem(onlineMetadata)
+        onlineMetadataMenuItem = onlineMetadata
+
         let neteaseItem = NSMenuItem(title: "仅显示网易云音乐", action: #selector(handleToggleNeteaseOnly), keyEquivalent: "")
         neteaseItem.target = self
         menu.addItem(neteaseItem)
@@ -119,19 +128,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
 
+        menu.delegate = self
         statusItem.menu = menu
         refreshMenuTitles()
     }
 
-    private func observeStateForMenu() {
-        appState.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                DispatchQueue.main.async {
-                    self?.refreshMenuTitles()
-                }
-            }
-            .store(in: &cancellables)
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refreshMenuTitles()
     }
 
     private func refreshMenuTitles() {
@@ -139,6 +142,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pinMenuItem?.state = appState.isPinned ? .on : .off
         keepAwakeMenuItem?.state = appState.keepAwake.isActive ? .on : .off
         hudInterceptMenuItem?.state = appState.systemHUD.interceptSystemHUD ? .on : .off
+        clipboardPauseMenuItem?.state = appState.clipboard.isPaused ? .on : .off
+        onlineMetadataMenuItem?.state = appState.mediaService.onlineMetadataEnabled ? .on : .off
         neteaseOnlyMenuItem?.state = appState.mediaService.neteaseOnlyMode ? .on : .off
         launchAtLoginMenuItem?.state = FileManager.default.fileExists(atPath: launchAgentURL.path) ? .on : .off
     }
@@ -158,6 +163,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             handler(event)
             return event
         }
+    }
+
+    @objc private func toggleClipboardPause() {
+        appState.clipboard.isPaused.toggle()
+    }
+
+    @objc private func toggleOnlineMetadata() {
+        appState.mediaService.onlineMetadataEnabled.toggle()
     }
 
     @objc private func handleToggleHUDIntercept() {

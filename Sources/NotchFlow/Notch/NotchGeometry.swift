@@ -102,12 +102,20 @@ struct NotchGeometry: Equatable {
         )
     }
 
-    static func resolveScreen(at index: Int) -> NSScreen? {
+    static func identifier(for screen: NSScreen) -> String? {
+        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+              let uuid = CGDisplayCreateUUIDFromDisplayID(number.uint32Value)?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    static func resolveScreen(_ preferredID: String?) -> NSScreen? {
         let screens = NSScreen.screens
-        guard !screens.isEmpty else { return nil }
-        if index >= 0 && index < screens.count {
-            return screens[index]
+        if let preferredID, let match = screens.first(where: { identifier(for: $0) == preferredID }) {
+            return match
         }
-        return NSScreen.main ?? screens.first
+        return screens.first(where: { screen in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+            return CGDisplayIsBuiltin(number.uint32Value) != 0
+        }) ?? screens.first
     }
 }

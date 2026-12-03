@@ -177,37 +177,98 @@ struct WorkingAgentBadgeView: View {
         }
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.15, paused: !isAnimated)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            let angle = isAnimated ? (t * 165.0).truncatingRemainder(dividingBy: 360.0) : 0.0
-            let pulse = isAnimated ? (0.5 + 0.5 * sin(t * 4.2)) : 0.0
+        ZStack {
+            Circle().fill(Color.white.opacity(0.08)).frame(width: size, height: size)
+            AgentRing(colors: ringColors, animated: isAnimated && !reduceMotion)
+            AgentBrandGlyph(kind: kind, size: size * 0.58)
+        }
+        .frame(width: size + 4, height: size + 4)
+    }
+}
 
-            ZStack {
-                if isAnimated {
-                    Circle()
-                        .stroke(ringColors.first?.opacity(0.18 + 0.24 * pulse) ?? Color.clear, lineWidth: 1.5)
-                        .frame(width: size + 2 + CGFloat(pulse) * 3, height: size + 2 + CGFloat(pulse) * 3)
-                }
+/// Core Animation rotates the gradient independently of SwiftUI layout.
+private struct AgentRing: NSViewRepresentable {
+    let colors: [Color]
+    let animated: Bool
 
-                Circle()
-                    .fill(Color.white.opacity(0.08))
-                    .frame(width: size, height: size)
+    func makeNSView(context: Context) -> RingView { RingView() }
 
-                Circle()
-                    .strokeBorder(
-                        AngularGradient(
-                            colors: ringColors,
-                            center: .center,
-                            angle: .degrees(angle)
-                        ),
-                        lineWidth: max(1.6, size * 0.085)
-                    )
-                    .frame(width: size, height: size)
+    func updateNSView(_ view: RingView, context: Context) {
+        view.configure(colors: colors, animated: animated)
+    }
 
-                AgentBrandGlyph(kind: kind, size: size * 0.58)
+    final class RingView: NSView {
+        private let gradient = CAGradientLayer()
+        private let maskRing = CAShapeLayer()
+        private let halo = CAShapeLayer()
+        private var palette: [Color] = []
+
+        init() {
+            super.init(frame: .zero)
+            let rootLayer = CALayer()
+            self.layer = rootLayer
+            self.wantsLayer = true
+            gradient.type = .conic
+            gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
+            gradient.endPoint = CGPoint(x: 1, y: 0.5)
+            maskRing.fillColor = nil
+            maskRing.strokeColor = NSColor.white.cgColor
+            gradient.mask = maskRing
+            halo.fillColor = nil
+            halo.lineWidth = 1.5
+            rootLayer.addSublayer(halo)
+            rootLayer.addSublayer(gradient)
+        }
+
+        required init?(coder: NSCoder) { nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            gradient.frame = bounds
+            maskRing.frame = gradient.bounds
+            halo.frame = bounds
+            let width = max(1.6, (bounds.width - 4) * 0.085)
+            maskRing.lineWidth = width
+            maskRing.path = CGPath(ellipseIn: gradient.bounds.insetBy(dx: 2 + width / 2, dy: 2 + width / 2), transform: nil)
+            halo.path = CGPath(ellipseIn: bounds.insetBy(dx: 0.8, dy: 0.8), transform: nil)
+            CATransaction.commit()
+        }
+
+        func configure(colors: [Color], animated: Bool) {
+            if colors != palette {
+                palette = colors
+                gradient.colors = colors.map { NSColor($0).cgColor }
+                halo.strokeColor = colors.first.map { NSColor($0).cgColor }
             }
-            .frame(width: size + 4, height: size + 4)
+            halo.isHidden = !animated
+            guard animated != (gradient.animation(forKey: "rotation") != nil) else { return }
+            if animated {
+                let frameRate = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 24)
+                let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+                spin.fromValue = 0
+                spin.toValue = Double.pi * 2
+                spin.duration = 360 / 165.0
+                spin.repeatCount = .infinity
+                spin.preferredFrameRateRange = frameRate
+                gradient.add(spin, forKey: "rotation")
+                let pulse = CABasicAnimation(keyPath: "opacity")
+                pulse.fromValue = 0.18
+                pulse.toValue = 0.42
+                pulse.duration = 0.75
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                pulse.preferredFrameRateRange = frameRate
+                halo.add(pulse, forKey: "pulse")
+            } else {
+                gradient.removeAnimation(forKey: "rotation")
+                halo.removeAnimation(forKey: "pulse")
+            }
         }
     }
 }

@@ -77,7 +77,12 @@ private struct CachedLogEntry: Sendable {
     let modDate: Date
     let fileSize: UInt64
     let session: AgentSession?
-    let needsAgeReeval: Bool
+    let reevaluateAt: Date?
+}
+
+private struct CachedLogHeader: Sendable {
+    let isIgnored: Bool
+    let firstPrompt: String
 }
 
 /// Monitors AI coding agents (Antigravity, Codex, and custom scripts) via an embedded
@@ -93,6 +98,7 @@ final class AgentMonitorService: ObservableObject {
     var debugMediaProvider: (() -> [String: Any])?
 
     private var listener: NWListener?
+    private var isScanning = false
     private var sniffTimer: Timer?
     private var bannerClearTask: Task<Void, Never>?
     private var lastSoundPlayedAt: Date = .distantPast
@@ -101,6 +107,7 @@ final class AgentMonitorService: ObservableObject {
     private var alertedWaitingKeys: [String: String] = [:]
     private var hasCompletedInitialSniff: Bool = false
     private var logFileCache: [String: CachedLogEntry] = [:]
+    private var logHeaderCache: [String: CachedLogHeader] = [:]
 
     var hasRunningAgent: Bool {
         sessions.contains { $0.status == .running }
@@ -506,26 +513,29 @@ final class AgentMonitorService: ObservableObject {
                 return
             }
 
+            var updated = sessions[idx]
             if status == .running {
                 pendingDoneAlertTasks[id]?.cancel()
                 pendingDoneAlertTasks.removeValue(forKey: id)
                 if prevStatus != .running {
-                    sessions[idx].runningStartedAt = now
+                    updated.runningStartedAt = now
                 }
             }
 
-            sessions[idx].title = nextTitle
-            sessions[idx].agentName = agentName
-            sessions[idx].kind = kind
-            sessions[idx].status = status
-            sessions[idx].detail = detail
-            sessions[idx].updatedAt = effectiveUpdatedAt
-            if let appBundleId { sessions[idx].appBundleId = appBundleId }
-            sessions[idx].isFromHook = sessions[idx].isFromHook || isFromHook
-            sessions[idx].waitingReason = waitingReason
-            sessions[idx].isAuthPrompt = isAuthPrompt
-            sessions[idx].turnKey = resolvedTurnKey
-            sessions[idx].waitingKey = resolvedWaitingKey
+            updated.title = nextTitle
+            updated.agentName = agentName
+            updated.kind = kind
+            updated.status = status
+            updated.detail = detail
+            updated.updatedAt = effectiveUpdatedAt
+            if let appBundleId { updated.appBundleId = appBundleId }
+            updated.isFromHook = updated.isFromHook || isFromHook
+            updated.waitingReason = waitingReason
+            updated.isAuthPrompt = isAuthPrompt
+            updated.turnKey = resolvedTurnKey
+            updated.waitingKey = resolvedWaitingKey
+
+            sessions[idx] = updated
 
             if isInitialSeed {
                 if status == .done {
@@ -716,13 +726,19 @@ final class AgentMonitorService: ObservableObject {
     }
 
     private func sniffLocalSessions() {
+        guard !isScanning else { return }
+        isScanning = true
         let cacheSnapshot = logFileCache
+        let headerCacheSnapshot = logHeaderCache
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let now = Date()
-            let scanResult = Self.scanLocalAgentLogs(now: now, cache: cacheSnapshot)
+            let scanResult = Self.scanLocalAgentLogs(now: now, cache: cacheSnapshot, headerCache: headerCacheSnapshot)
             Task { @MainActor in
                 guard let self else { return }
+                self.isScanning = false
+                guard self.sniffTimer != nil else { return }
                 self.logFileCache = scanResult.updatedCache
+                self.logHeaderCache = scanResult.updatedHeaderCache
                 let isInitialSeed = !self.hasCompletedInitialSniff
                 self.hasCompletedInitialSniff = true
 
@@ -784,10 +800,12 @@ final class AgentMonitorService: ObservableObject {
 
     private nonisolated static func scanLocalAgentLogs(
         now: Date = Date(),
-        cache: [String: CachedLogEntry]
-    ) -> (sessions: [AgentSession], updatedCache: [String: CachedLogEntry]) {
+        cache: [String: CachedLogEntry],
+        headerCache: [String: CachedLogHeader]
+    ) -> (sessions: [AgentSession], updatedCache: [String: CachedLogEntry], updatedHeaderCache: [String: CachedLogHeader]) {
         var found: [AgentSession] = []
         var updatedCache: [String: CachedLogEntry] = [:]
+        var updatedHeaderCache: [String: CachedLogHeader] = [:]
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
 
@@ -814,13 +832,16 @@ final class AgentMonitorService: ObservableObject {
             recentAgy.sort { $0.modDate > $1.modDate }
             for entry in recentAgy.prefix(8) {
                 let cacheKey = "agy:\(entry.cid)"
+                let pathKey = entry.url.path
+                if let existingHeader = headerCache[pathKey] {
+                    updatedHeaderCache[pathKey] = existingHeader
+                }
                 let age = max(0, now.timeIntervalSince(entry.modDate))
                 if let cached = cache[cacheKey],
                    cached.modDate == entry.modDate,
                    cached.fileSize == entry.fileSize
                 {
-                    let shouldReeval = cached.needsAgeReeval && (age < 8.0 || age >= 295.0)
-                    if !shouldReeval {
+                    if cached.reevaluateAt.map({ now < $0 }) ?? true {
                         updatedCache[cacheKey] = cached
                         if let s = cached.session {
                             found.append(s)
@@ -828,18 +849,24 @@ final class AgentMonitorService: ObservableObject {
                         continue
                     }
                 }
-                if let session = parseAntigravityTranscript(
+                let parsed = parseAntigravityTranscript(
                     url: entry.url,
                     conversationId: entry.cid,
                     modDate: entry.modDate,
-                    now: now
-                ) {
-                    let needsReeval = (session.status == .running || session.status == .waiting)
+                    fileSize: entry.fileSize,
+                    now: now,
+                    cachedHeader: headerCache[pathKey]
+                )
+                if let newHeader = parsed.header {
+                    updatedHeaderCache[pathKey] = newHeader
+                }
+                if let session = parsed.session {
+                    let nextBoundary = [2, 180, 300].first { TimeInterval($0) > age }
                     updatedCache[cacheKey] = CachedLogEntry(
                         modDate: entry.modDate,
                         fileSize: entry.fileSize,
                         session: session,
-                        needsAgeReeval: needsReeval
+                        reevaluateAt: nextBoundary.map { entry.modDate.addingTimeInterval(TimeInterval($0)) }
                     )
                     found.append(session)
                 } else {
@@ -847,7 +874,7 @@ final class AgentMonitorService: ObservableObject {
                         modDate: entry.modDate,
                         fileSize: entry.fileSize,
                         session: nil,
-                        needsAgeReeval: false
+                        reevaluateAt: nil
                     )
                 }
             }
@@ -886,6 +913,10 @@ final class AgentMonitorService: ObservableObject {
             for entry in recentCodex.prefix(14) {
                 if codexCollected >= 6 { break }
                 let cacheKey = "codex:\(entry.url.path)"
+                let pathKey = entry.url.path
+                if let existingHeader = headerCache[pathKey] {
+                    updatedHeaderCache[pathKey] = existingHeader
+                }
                 let age = max(0, now.timeIntervalSince(entry.modDate))
                 if let cached = cache[cacheKey],
                    cached.modDate == entry.modDate,
@@ -895,8 +926,7 @@ final class AgentMonitorService: ObservableObject {
                         updatedCache[cacheKey] = cached
                         continue
                     }
-                    let shouldReeval = cached.needsAgeReeval && (age < 26.0 || age >= 295.0)
-                    if !shouldReeval {
+                    if cached.reevaluateAt.map({ now < $0 }) ?? true {
                         updatedCache[cacheKey] = cached
                         if let s = cached.session {
                             found.append(s)
@@ -905,18 +935,24 @@ final class AgentMonitorService: ObservableObject {
                         continue
                     }
                 }
-                if let session = parseCodexSession(
+                let parsed = parseCodexSession(
                     url: entry.url,
                     name: entry.name,
                     modDate: entry.modDate,
-                    now: now
-                ) {
-                    let needsReeval = (session.status == .running || session.status == .waiting)
+                    fileSize: entry.fileSize,
+                    now: now,
+                    cachedHeader: headerCache[pathKey]
+                )
+                if let newHeader = parsed.header {
+                    updatedHeaderCache[pathKey] = newHeader
+                }
+                if let session = parsed.session {
+                    let nextBoundary = [25, 300, 600].first { TimeInterval($0) > age }
                     updatedCache[cacheKey] = CachedLogEntry(
                         modDate: entry.modDate,
                         fileSize: entry.fileSize,
                         session: session,
-                        needsAgeReeval: needsReeval
+                        reevaluateAt: nextBoundary.map { entry.modDate.addingTimeInterval(TimeInterval($0)) }
                     )
                     found.append(session)
                     codexCollected += 1
@@ -925,13 +961,13 @@ final class AgentMonitorService: ObservableObject {
                         modDate: entry.modDate,
                         fileSize: entry.fileSize,
                         session: nil,
-                        needsAgeReeval: false
+                        reevaluateAt: nil
                     )
                 }
             }
         }
 
-        return (found, updatedCache)
+        return (found, updatedCache, updatedHeaderCache)
     }
 
     private nonisolated static func recentCodexSessionDirectories(under root: URL, fm: FileManager) -> [URL] {
@@ -979,37 +1015,48 @@ final class AgentMonitorService: ObservableObject {
         url: URL,
         conversationId: String,
         modDate: Date,
-        now: Date
-    ) -> AgentSession? {
+        fileSize: UInt64,
+        now: Date,
+        cachedHeader: CachedLogHeader?
+    ) -> (session: AgentSession?, header: CachedLogHeader?) {
         autoreleasepool {
-            guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            if let cachedHeader, cachedHeader.isIgnored {
+                return (nil, cachedHeader)
+            }
+            guard fileSize > 0 else { return (nil, cachedHeader) }
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return (nil, cachedHeader) }
             defer { try? handle.close() }
 
-            let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
-            guard fileSize > 0 else { return nil }
+            var firstUserInputText = cachedHeader?.firstPrompt ?? ""
+            var resolvedHeader = cachedHeader
 
-            // Read head up to 16 KB for initial USER_INPUT topic fallback (UTF-8 safe line slicing)
-            let headLimit: UInt64 = 16_384
-            let headLen = Int(min(fileSize, headLimit))
-            try? handle.seek(toOffset: 0)
-            let headData = handle.readData(ofLength: headLen)
-            var firstUserInputText = ""
-            for line in decodeHeadLines(headData, isTruncated: fileSize > headLimit) where !line.isEmpty {
-                guard let lineData = line.data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                      (obj["type"] as? String) == "USER_INPUT"
-                else { continue }
-                if let src = obj["source"] as? String {
-                    let upper = src.uppercased()
-                    if upper.contains("SUBAGENT") && upper != "USER_EXPLICIT" {
-                        return nil
+            if cachedHeader == nil {
+                // Read head up to 16 KB once per file for initial USER_INPUT topic & subagent filter
+                let headLimit: UInt64 = 16_384
+                let headLen = Int(min(fileSize, headLimit))
+                try? handle.seek(toOffset: 0)
+                let headData = handle.readData(ofLength: headLen)
+                for line in decodeHeadLines(headData, isTruncated: fileSize > headLimit) where !line.isEmpty {
+                    guard containsASCII(line, "\"USER_INPUT\""),
+                          let lineData = line.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                          (obj["type"] as? String) == "USER_INPUT"
+                    else { continue }
+                    if let src = obj["source"] as? String {
+                        let upper = src.uppercased()
+                        if upper.contains("SUBAGENT") && upper != "USER_EXPLICIT" {
+                            return (nil, CachedLogHeader(isIgnored: true, firstPrompt: ""))
+                        }
+                    }
+                    guard let content = obj["content"] as? String else { continue }
+                    let cleaned = cleanUserRequestTitle(content)
+                    if !cleaned.isEmpty {
+                        firstUserInputText = cleaned
+                        break
                     }
                 }
-                guard let content = obj["content"] as? String else { continue }
-                let cleaned = cleanUserRequestTitle(content)
-                if !cleaned.isEmpty {
-                    firstUserInputText = cleaned
-                    break
+                if !firstUserInputText.isEmpty || fileSize >= headLimit {
+                    resolvedHeader = CachedLogHeader(isIgnored: false, firstPrompt: firstUserInputText)
                 }
             }
 
@@ -1025,7 +1072,54 @@ final class AgentMonitorService: ObservableObject {
             var hasPendingBackgroundTask = false
             var lastObj: [String: Any]?
 
-            for line in rawLines where !line.isEmpty {
+            // Find the last valid JSON object from the end (usually the very last non-empty line)
+            var lastObjLineIndex = -1
+            for idx in rawLines.indices.reversed() {
+                let line = rawLines[idx]
+                guard !line.isEmpty else { continue }
+                if let lineData = line.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
+                {
+                    lastObj = obj
+                    lastObjLineIndex = idx
+                    break
+                }
+            }
+
+            guard let lastObj else { return (nil, resolvedHeader) }
+
+            for (idx, line) in rawLines.enumerated() where !line.isEmpty {
+                if idx == lastObjLineIndex {
+                    let stepType = lastObj["type"] as? String ?? ""
+                    let stepStatus = lastObj["status"] as? String ?? ""
+                    let stepContent = lastObj["content"] as? String ?? ""
+                    if stepType == "USER_INPUT" {
+                        if let stepIdx = lastObj["step_index"] as? Int {
+                            lastUserInputStep = stepIdx
+                        }
+                        let cleaned = cleanUserRequestTitle(stepContent)
+                        if !cleaned.isEmpty {
+                            lastUserInputText = cleaned
+                        }
+                        hasPendingBackgroundTask = false
+                    } else if stepType == "SYSTEM_MESSAGE" {
+                        hasPendingBackgroundTask = false
+                    } else if stepType == "GENERIC" {
+                        if stepStatus == "RUNNING" || stepContent.contains("Tool is running as a background task") {
+                            hasPendingBackgroundTask = true
+                        }
+                    }
+                    continue
+                }
+
+                // Lightweight UTF-8 byte pre-filter before JSONSerialization
+                guard !containsASCII(line, "\"token_count\""),
+                      !containsASCII(line, "\"token_usage_record\""),
+                      containsASCII(line, "\"USER_INPUT\"")
+                        || containsASCII(line, "\"SYSTEM_MESSAGE\"")
+                        || containsASCII(line, "\"GENERIC\"")
+                else { continue }
+
                 guard let lineData = line.data(using: .utf8),
                       let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
                 else { continue }
@@ -1035,8 +1129,8 @@ final class AgentMonitorService: ObservableObject {
                 let stepContent = obj["content"] as? String ?? ""
 
                 if stepType == "USER_INPUT" {
-                    if let idx = obj["step_index"] as? Int {
-                        lastUserInputStep = idx
+                    if let stepIdx = obj["step_index"] as? Int {
+                        lastUserInputStep = stepIdx
                     }
                     let cleaned = cleanUserRequestTitle(stepContent)
                     if !cleaned.isEmpty {
@@ -1050,11 +1144,7 @@ final class AgentMonitorService: ObservableObject {
                         hasPendingBackgroundTask = true
                     }
                 }
-
-                lastObj = obj
             }
-
-            guard let lastObj else { return nil }
 
             let taskTitle: String = {
                 if lastUserInputText.count >= 5 { return truncateTitle(lastUserInputText, maxLen: 26) }
@@ -1135,9 +1225,9 @@ final class AgentMonitorService: ObservableObject {
                 }
             }
 
-            guard let resolvedStatus = status else { return nil }
+            guard let resolvedStatus = status else { return (nil, resolvedHeader) }
             if resolvedStatus == .idle && age >= 300 {
-                return AgentSession(
+                return (AgentSession(
                     id: "sniff-antigravity-\(conversationId.prefix(8))",
                     agentName: "Antigravity",
                     kind: .antigravity,
@@ -1152,10 +1242,10 @@ final class AgentMonitorService: ObservableObject {
                     waitingKey: nil,
                     waitingReason: nil,
                     isAuthPrompt: false
-                )
+                ), resolvedHeader)
             }
 
-            return AgentSession(
+            return (AgentSession(
                 id: "sniff-antigravity-\(conversationId.prefix(8))",
                 agentName: "Antigravity",
                 kind: .antigravity,
@@ -1170,7 +1260,7 @@ final class AgentMonitorService: ObservableObject {
                 waitingKey: resolvedStatus == .waiting ? "w-\(lastStepIndex)" : nil,
                 waitingReason: waitingReason.map { truncateTitle($0, maxLen: 34) },
                 isAuthPrompt: isAuthPrompt
-            )
+            ), resolvedHeader)
         }
     }
 
@@ -1178,42 +1268,52 @@ final class AgentMonitorService: ObservableObject {
         url: URL,
         name: String,
         modDate: Date,
-        now: Date
-    ) -> AgentSession? {
+        fileSize: UInt64,
+        now: Date,
+        cachedHeader: CachedLogHeader?
+    ) -> (session: AgentSession?, header: CachedLogHeader?) {
         autoreleasepool {
-            guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            if let cachedHeader, cachedHeader.isIgnored {
+                return (nil, cachedHeader)
+            }
+            guard fileSize > 0 else { return (nil, cachedHeader) }
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return (nil, cachedHeader) }
             defer { try? handle.close() }
 
-            let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
-            guard fileSize > 0 else { return nil }
+            var firstPrompt = cachedHeader?.firstPrompt ?? ""
+            var resolvedHeader = cachedHeader
 
-            let headLimit: UInt64 = 16_384
-            let headLen = Int(min(fileSize, headLimit))
-            try? handle.seek(toOffset: 0)
-            let headData = handle.readData(ofLength: headLen)
-            var firstPrompt = ""
-            for line in decodeHeadLines(headData, isTruncated: fileSize > headLimit) where !line.isEmpty {
-                if let lineData = line.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                   (obj["type"] as? String) == "session_meta",
-                   let payload = obj["payload"] as? [String: Any]
-                {
-                    // Subagent/guardian/memory threads use a dictionary source or subagent marker; skip them.
-                    if payload["source"] is [String: Any] {
-                        return nil
-                    }
-                    if let srcStr = payload["source"] as? String {
-                        let lower = srcStr.lowercased()
-                        if lower.contains("subagent") || lower.contains("guardian") || lower.contains("memory") {
-                            return nil
+            if cachedHeader == nil {
+                let headLimit: UInt64 = 16_384
+                let headLen = Int(min(fileSize, headLimit))
+                try? handle.seek(toOffset: 0)
+                let headData = handle.readData(ofLength: headLen)
+                for line in decodeHeadLines(headData, isTruncated: fileSize > headLimit) where !line.isEmpty {
+                    guard !containsASCII(line, "\"token_count\""),
+                          !containsASCII(line, "\"token_usage_record\""),
+                          let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+                    else { continue }
+                    if obj["type"] as? String == "session_meta", let payload = obj["payload"] as? [String: Any] {
+                        // Subagent/guardian/memory threads use a dictionary source or subagent marker; skip them.
+                        if payload["source"] is [String: Any] {
+                            return (nil, CachedLogHeader(isIgnored: true, firstPrompt: ""))
+                        }
+                        if let srcStr = payload["source"] as? String {
+                            let lower = srcStr.lowercased()
+                            if lower.contains("subagent") || lower.contains("guardian") || lower.contains("memory") {
+                                return (nil, CachedLogHeader(isIgnored: true, firstPrompt: ""))
+                            }
                         }
                     }
-                }
-                if firstPrompt.isEmpty, let p = extractCodexUserMessage(from: line) {
-                    if p.hasPrefix("The following is the Codex") {
-                        return nil
+                    if firstPrompt.isEmpty, let p = extractCodexUserMessage(from: obj) {
+                        if p.hasPrefix("The following is the Codex") {
+                            return (nil, CachedLogHeader(isIgnored: true, firstPrompt: ""))
+                        }
+                        firstPrompt = p
                     }
-                    firstPrompt = p
+                }
+                if !firstPrompt.isEmpty || fileSize >= headLimit {
+                    resolvedHeader = CachedLogHeader(isIgnored: false, firstPrompt: firstPrompt)
                 }
             }
 
@@ -1232,17 +1332,22 @@ final class AgentMonitorService: ObservableObject {
             var waitingIndex = 0
 
             for (i, line) in rawLines.enumerated() where !line.isEmpty {
-                if let p = extractCodexUserMessage(from: line) {
+                // Lightweight UTF-8 byte pre-filter: skip noisy/large token accounting & streaming delta lines
+                if containsASCII(line, "\"token_count\"")
+                    || containsASCII(line, "\"token_usage_record\"")
+                    || containsASCII(line, "\"agent_message_delta\"")
+                    || containsASCII(line, "\"agent_reasoning_delta\"")
+                {
+                    continue
+                }
+                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+                if let p = extractCodexUserMessage(from: obj) {
                     promptCount += 1
                     lastPrompt = p
                     isTurnActive = true
                     sawTaskComplete = false
                     lastApprovalReason = nil
                 }
-                guard let lineData = line.data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
-                else { continue }
-
                 let topType = obj["type"] as? String ?? ""
                 let payload = obj["payload"] as? [String: Any]
                 let payloadType = (payload?["type"] as? String) ?? topType
@@ -1275,7 +1380,7 @@ final class AgentMonitorService: ObservableObject {
             }
 
             if lastPrompt.hasPrefix("The following is the Codex") || firstPrompt.hasPrefix("The following is the Codex") {
-                return nil
+                return (nil, CachedLogHeader(isIgnored: true, firstPrompt: ""))
             }
 
             let taskTitle: String = {
@@ -1312,7 +1417,7 @@ final class AgentMonitorService: ObservableObject {
             let sessionSuffix = String(name.suffix(12))
             let turnKey = lastTurnId.map { "codex-\($0)" } ?? "codex-u-\(promptCount)"
 
-            return AgentSession(
+            return (AgentSession(
                 id: "sniff-codex-\(sessionSuffix)",
                 agentName: "Codex",
                 kind: .codex,
@@ -1327,15 +1432,11 @@ final class AgentMonitorService: ObservableObject {
                 waitingKey: status == .waiting ? "codex-w-\(waitingIndex)" : nil,
                 waitingReason: waitingReason,
                 isAuthPrompt: isAuthPrompt
-            )
+            ), resolvedHeader)
         }
     }
 
-    private nonisolated static func extractCodexUserMessage(from line: String) -> String? {
-        guard let lineData = line.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
-        else { return nil }
-
+    private nonisolated static func extractCodexUserMessage(from obj: [String: Any]) -> String? {
         let topType = obj["type"] as? String ?? ""
         let payload = obj["payload"] as? [String: Any]
         let payloadType = payload?["type"] as? String ?? ""
@@ -1363,6 +1464,18 @@ final class AgentMonitorService: ObservableObject {
         return nil
     }
 
+    private nonisolated static func containsASCII(_ haystack: String, _ needle: String) -> Bool {
+        var h = haystack
+        return h.withUTF8 { hBuf in
+            var n = needle
+            return n.withUTF8 { nBuf in
+                guard let hBase = hBuf.baseAddress, let nBase = nBuf.baseAddress,
+                      nBuf.count > 0, hBuf.count >= nBuf.count else { return false }
+                return memmem(hBase, hBuf.count, nBase, nBuf.count) != nil
+            }
+        }
+    }
+
     private nonisolated static func decodeHeadLines(_ data: Data, isTruncated: Bool) -> [String] {
         let slice: Data
         if isTruncated, let lastNL = data.lastIndex(of: 0x0A) {
@@ -1386,6 +1499,12 @@ final class AgentMonitorService: ObservableObject {
         return String(decoding: slice, as: UTF8.self).components(separatedBy: .newlines)
     }
 
+    private nonisolated static let quoteTagRegex = try! NSRegularExpression(pattern: "@\\[Quote\\]")
+    private nonisolated static let attachmentTagRegex = try! NSRegularExpression(pattern: "\\[Attachment[^\\]]*\\]")
+    private nonisolated static let markdownLinkRegex = try! NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\([^)]+\\)")
+    private nonisolated static let whitespaceCollapseRegex = try! NSRegularExpression(pattern: "\\s+")
+    private nonisolated static let titleTrimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，。、：:,.!?！？"))
+
     private nonisolated static func cleanUserRequestTitle(_ raw: String) -> String {
         var text = raw
         if let range = text.range(of: "<ADDITIONAL_METADATA>") {
@@ -1394,14 +1513,19 @@ final class AgentMonitorService: ObservableObject {
         // Strip XML-like wrapper tags and @[Quote] markers
         text = text.replacingOccurrences(of: "<USER_REQUEST>", with: "")
         text = text.replacingOccurrences(of: "</USER_REQUEST>", with: "")
-        text = text.replacingOccurrences(of: "@\\[Quote\\]", with: "", options: .regularExpression)
-        text = text.replacingOccurrences(of: "\\[Attachment[^\\]]*\\]", with: "", options: .regularExpression)
+        if text.contains("@[Quote]") {
+            text = quoteTagRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+        }
+        if text.contains("[Attachment") {
+            text = attachmentTagRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+        }
         // Replace markdown links [label](url) -> label
-        text = text.replacingOccurrences(of: "\\[([^\\]]+)\\]\\([^)]+\\)", with: "$1", options: .regularExpression)
+        if text.contains("](") {
+            text = markdownLinkRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1")
+        }
         // Collapse whitespace and newlines
-        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，。、：:,.!?！？"))
-        text = text.trimmingCharacters(in: trimSet)
+        text = whitespaceCollapseRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+        text = text.trimmingCharacters(in: titleTrimSet)
         return text
     }
 

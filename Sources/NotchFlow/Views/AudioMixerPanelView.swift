@@ -13,12 +13,12 @@ struct AudioMixerPanelView: View {
                     Image(systemName: "shield.lefthalf.filled")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.orange)
-                    Text("未接管硬件按键，系统原生音量/亮度弹窗会同时出现")
+                    Text("当前使用系统音量和亮度提示")
                         .font(.system(size: 10))
                         .foregroundStyle(.white.opacity(0.72))
                         .lineLimit(1)
                     Spacer()
-                    Button("去授权隐藏") {
+                    Button("授权使用刘海提示") {
                         systemHUD.openAccessibilitySettings()
                     }
                     .font(.system(size: 9.5, weight: .bold))

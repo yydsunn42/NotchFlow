@@ -14,7 +14,7 @@ final class NotchWindowController: NSObject {
     private let appState: AppState
     private var panel: NotchPanel!
     private var hostingView: NSHostingView<NotchRootView>!
-    private var geometry: NotchGeometry
+    private var geometry: NotchGeometry!
 
     private var globalMouseMoveMonitor: Any?
     private var localMouseMoveMonitor: Any?
@@ -25,19 +25,26 @@ final class NotchWindowController: NSObject {
     private var accumulatedSwipeX: CGFloat = 0
     private var lastSwipeTriggeredAt: Date = .distantPast
 
+    private struct HitRectKey: Equatable {
+        let isExpanded: Bool
+        let hasDropDownAlert: Bool
+        let leftWingWidth: CGFloat
+        let rightWingWidth: CGFloat
+        let geometry: NotchGeometry
+    }
+
     private var hoverOpenTask: Task<Void, Never>?
     private var hoverCloseTask: Task<Void, Never>?
     private var screenObserver: NSObjectProtocol?
     private var stateCancellables = Set<AnyCancellable>()
+    private var cachedHitRectKey: HitRectKey?
+    private var cachedHitRect: CGRect = .zero
+    private var cachedAlertBarRect: CGRect = .zero
 
     init(appState: AppState) {
         self.appState = appState
-        let screen = NotchGeometry.resolveScreen(at: appState.selectedScreenIndex) ?? NSScreen.main ?? NSScreen.screens[0]
-        self.geometry = NotchGeometry.forScreen(screen)
         super.init()
-
-        setupPanel(on: screen)
-        setupMonitors()
+        reanchorToCurrentScreen()
         observeState()
     }
 
@@ -81,12 +88,13 @@ final class NotchWindowController: NSObject {
         self.panel = panel
         self.hostingView = hosting
 
+        refreshHitRectCache()
         panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
     }
 
     private func observeState() {
-        appState.$selectedScreenIndex
+        appState.$preferredScreenID
             .removeDuplicates()
             .sink { [weak self] _ in
                 DispatchQueue.main.async {
@@ -98,6 +106,7 @@ final class NotchWindowController: NSObject {
         appState.objectWillChange
             .sink { [weak self] _ in
                 DispatchQueue.main.async {
+                    self?.refreshHitRectCache()
                     self?.updateMousePassthrough()
                 }
             }
@@ -115,11 +124,21 @@ final class NotchWindowController: NSObject {
     }
 
     private func reanchorToCurrentScreen() {
-        guard let screen = NotchGeometry.resolveScreen(at: appState.selectedScreenIndex) else { return }
+        guard let screen = NotchGeometry.resolveScreen(appState.preferredScreenID) else {
+            panel?.orderOut(nil)
+            return
+        }
+        guard panel != nil else {
+            setupPanel(on: screen)
+            setupMonitors()
+            return
+        }
+        panel.orderFrontRegardless()
         geometry = NotchGeometry.forScreen(screen)
         let frame = geometry.panelFrame
         panel.setFrame(frame, display: true)
         hostingView.rootView = NotchRootView(appState: appState, geometry: geometry)
+        refreshHitRectCache()
         updateMousePassthrough()
     }
 
@@ -192,35 +211,61 @@ final class NotchWindowController: NSObject {
         }
     }
 
-    private func currentHitRect() -> CGRect {
-        let rect = geometry.activeScreenRect(
-            isExpanded: appState.isExpanded,
-            hasDropDownAlert: appState.activeAlert != nil,
-            leftWingWidth: appState.compactLeftWingWidth,
-            rightWingWidth: appState.compactRightWingWidth
+    private func refreshHitRectCache() {
+        guard let geometry else { return }
+        let isExpanded = appState.isExpanded
+        let hasAlert = appState.activeAlert != nil
+        let leftWing = appState.compactLeftWingWidth
+        let rightWing = appState.compactRightWingWidth
+        let key = HitRectKey(
+            isExpanded: isExpanded,
+            hasDropDownAlert: hasAlert,
+            leftWingWidth: leftWing,
+            rightWingWidth: rightWing,
+            geometry: geometry
         )
-        if appState.isExpanded {
-            return rect.insetBy(dx: -4, dy: -4)
+        guard key != cachedHitRectKey else { return }
+        cachedHitRectKey = key
+
+        let rect = geometry.activeScreenRect(
+            isExpanded: isExpanded,
+            hasDropDownAlert: hasAlert,
+            leftWingWidth: leftWing,
+            rightWingWidth: rightWing
+        )
+        if isExpanded {
+            cachedHitRect = rect.insetBy(dx: -4, dy: -4)
+            cachedAlertBarRect = .zero
         } else {
-            return CGRect(
+            cachedHitRect = CGRect(
                 x: rect.minX - 6,
                 y: rect.minY - 6,
                 width: rect.width + 12,
                 height: rect.height + 6
             )
+            cachedAlertBarRect = hasAlert
+                ? geometry.alertBarScreenRect(leftWingWidth: leftWing, rightWingWidth: rightWing).insetBy(dx: -4, dy: -4)
+                : .zero
         }
+    }
+
+    private func currentHitRect() -> CGRect {
+        if cachedHitRectKey == nil {
+            refreshHitRectCache()
+        }
+        return cachedHitRect
     }
 
     private func isPointInActiveAlertBar(_ point: CGPoint) -> Bool {
         guard !appState.isExpanded, appState.activeAlert != nil else { return false }
-        let rect = geometry.alertBarScreenRect(
-            leftWingWidth: appState.compactLeftWingWidth,
-            rightWingWidth: appState.compactRightWingWidth
-        )
-        return rect.insetBy(dx: -4, dy: -4).contains(point)
+        if cachedHitRectKey == nil {
+            refreshHitRectCache()
+        }
+        return cachedAlertBarRect.contains(point)
     }
 
     private func updateMousePassthrough() {
+        guard panel != nil else { return }
         let inside = currentHitRect().contains(NSEvent.mouseLocation)
         if panel.ignoresMouseEvents == inside {
             panel.ignoresMouseEvents = !inside
@@ -229,8 +274,18 @@ final class NotchWindowController: NSObject {
 
     private func handleMouseMoved() {
         let point = NSEvent.mouseLocation
-        let hitRect = currentHitRect()
-        let inside = hitRect.contains(point)
+        let inside = cachedHitRect.contains(point)
+
+        // Fast-path rejection: mouse outside notch while collapsed and idle
+        if !inside
+            && !appState.isExpanded
+            && !appState.isHoveringNotch
+            && hoverOpenTask == nil
+            && hoverCloseTask == nil
+            && panel.ignoresMouseEvents
+        {
+            return
+        }
 
         if panel.ignoresMouseEvents == inside {
             panel.ignoresMouseEvents = !inside

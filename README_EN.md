@@ -78,7 +78,7 @@ English | [简体中文](README.md)
   - Combines optional `media-control` streaming, Accessibility inspection, and **Core Audio per-process audio output detection** so the music notch stays visible even when browser videos (Bilibili, YouTube, etc.) steal macOS Now Playing, and hides cleanly when music is paused or quit.
   - HD album cover lookup, dynamic accent colors, playback order cycling, and live synced LRC lyrics.
 - **System HUD Takeover & Per-App Volume Mixer**
-  - Intercepts hardware volume/brightness keys via `CGEventTap` and displays clean inline notch bars instead of macOS's bulky center HUD.
+  - Intercepts hardware volume/brightness keys via `CGEventTap` and displays a separate row below the notch instead of macOS's bulky center HUD.
   - Adjust volume (`0%–150%`) and mute individual audio-producing apps independently via **macOS 14.2+ Core Audio Process Taps**—no virtual audio kernel extensions required.
 - **Multi-Session AI Agent Monitor**
   - Zero-config local log sniffing for **Antigravity** and **Codex CLI** (tracking multiple concurrent tasks independently) plus an embedded loopback HTTP API on `127.0.0.1:47891`.
@@ -113,9 +113,9 @@ open /Applications/NotchFlow.app
 
 ---
 
-## Permissions (100% Local)
+## Permissions and Online Features
 
-NotchFlow runs completely offline with zero analytics or telemetry:
+Clipboard history stays in memory. You can pause recording from the menu bar. Online lyrics and artwork lookup is enabled by default and sends the track title and artist to NetEase, with Apple iTunes and LRCLIB as fallbacks. You can turn it off from the menu bar.
 
 - **Accessibility / Device Control & Data Access**: Required to intercept hardware volume/brightness keys and inspect NetEase Cloud Music track metadata.
 - **System Audio Recording Only**: Required by macOS 14.2+ Core Audio Process Taps to mix per-app volumes.

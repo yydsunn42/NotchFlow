@@ -53,6 +53,21 @@ struct NowPlayingTrack {
     var appIcon: NSImage?
     var canSeek: Bool
     var sourceName: String
+
+    func isEquivalent(to other: NowPlayingTrack) -> Bool {
+        title == other.title
+            && artist == other.artist
+            && album == other.album
+            && abs(duration - other.duration) < 0.05
+            && abs(elapsed - other.elapsed) < 0.05
+            && isPlaying == other.isPlaying
+            && artwork === other.artwork
+            && accentColor == other.accentColor
+            && bundleIdentifier == other.bundleIdentifier
+            && appIcon === other.appIcon
+            && canSeek == other.canSeek
+            && sourceName == other.sourceName
+    }
 }
 
 private struct NetEaseAXSnapshot {
@@ -77,15 +92,41 @@ final class MediaService: ObservableObject {
     @Published private(set) var lyrics: [LyricLine] = []
     @Published private(set) var activeLyricIndex: Int? = nil
     @Published private(set) var isLoadingMetadata: Bool = false
-    @Published private(set) var lastAXDebugSummary: String = ""
+    private(set) var lastAXDebugSummary: String = ""
     @Published private(set) var copiedInstallHint: Bool = false
     @Published private(set) var playbackMode: PlaybackOrderMode = .sequential
+    @Published var onlineMetadataEnabled = UserDefaults.standard.object(forKey: "onlineMetadataEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(onlineMetadataEnabled, forKey: "onlineMetadataEnabled")
+            enrichmentTask?.cancel()
+            lastEnrichedKey = ""
+            isLoadingMetadata = false
+            if onlineMetadataEnabled, let track {
+                triggerEnrichmentIfNeeded(title: track.title, artist: track.artist, needsArtwork: track.artwork == nil || track.artwork === track.appIcon)
+            }
+        }
+    }
     @Published var neteaseOnlyMode: Bool = true {
         didSet {
-            if neteaseOnlyMode, let bid = track?.bundleIdentifier, bid != neteaseBundleID {
-                clearTrack()
+            if neteaseOnlyMode {
+                pollTimer?.invalidate()
+                pollTimer = nil
+                if let bid = track?.bundleIdentifier, bid != neteaseBundleID {
+                    clearTrack()
+                }
+                startNetEaseWatchTimer()
+                if neteaseApplication != nil {
+                    syncNetEaseBackgroundPlayback(forceAX: true)
+                }
+            } else {
+                neteaseWatchTimer?.invalidate()
+                neteaseWatchTimer = nil
+                if mediaControlPath == nil {
+                    startFallbackPolling()
+                } else {
+                    refreshNativeNowPlaying()
+                }
             }
-            refreshNativeNowPlaying()
         }
     }
 
@@ -98,6 +139,10 @@ final class MediaService: ObservableObject {
             if isMusicPanelVisible {
                 syncElapsedNow()
                 startElapsedTick()
+                if neteaseOnlyMode, neteaseApplication != nil, track?.isPlaying == true {
+                    lastNetEaseAXInspectAt = .distantPast
+                    syncNetEaseBackgroundPlayback(forceAX: true)
+                }
             } else {
                 elapsedTimer?.invalidate()
                 elapsedTimer = nil
@@ -136,6 +181,8 @@ final class MediaService: ObservableObject {
 
     private var pollTimer: Timer?
     private var elapsedTimer: Timer?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var neteaseApplication: NSRunningApplication?
     private var neteaseWatchTimer: Timer?
     private var consecutiveNetEaseSilentTicks: Int = 0
     private var lastElapsedTick = Date()
@@ -146,14 +193,19 @@ final class MediaService: ObservableObject {
     private var cachedAccent: Color = Color(red: 0.78, green: 0.62, blue: 0.88)
 
     private var isInspectingNetEase = false
+    private var isCheckingNetEaseAudio = false
+    private var lastNetEaseAudioActive = false
+    private var lastNetEaseAXInspectAt: Date = .distantPast
     private var configuredCEFPid: pid_t = 0
     private var lastNetEaseSnapshot: NetEaseAXSnapshot?
 
     private let neteaseBundleID = "com.netease.163music"
+    private static var appIconCache: [String: NSImage] = [:]
 
     init() {
         mediaControlPath = Self.locateMediaControl()
         setupObservers()
+        neteaseApplication = NSRunningApplication.runningApplications(withBundleIdentifier: neteaseBundleID).first
         start()
     }
 
@@ -166,8 +218,14 @@ final class MediaService: ObservableObject {
         if let path = mediaControlPath {
             needsMediaControlHint = false
             startMediaControlStream(binaryPath: path)
-        } else {
+        } else if !neteaseOnlyMode {
             startFallbackPolling()
+        } else {
+            if neteaseApplication != nil {
+                syncNetEaseBackgroundPlayback(forceAX: true)
+            } else if needsMediaControlHint {
+                needsMediaControlHint = false
+            }
         }
         lastElapsedTick = Date()
         startNetEaseWatchTimer()
@@ -187,6 +245,8 @@ final class MediaService: ObservableObject {
             DistributedNotificationCenter.default().removeObserver(obs)
         }
         distributedObservers.removeAll()
+        for obs in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
+        workspaceObservers.removeAll()
     }
 
     func requestAccessibilityPermission() {
@@ -209,10 +269,21 @@ final class MediaService: ObservableObject {
     }
 
     private func clearTrack() {
-        track = nil
-        lyrics = []
-        activeLyricIndex = nil
+        if track != nil { track = nil }
+        if !lyrics.isEmpty { lyrics = [] }
+        if activeLyricIndex != nil { activeLyricIndex = nil }
         lastEnrichedKey = ""
+    }
+
+    private func setTrackIfChanged(_ newTrack: NowPlayingTrack?) {
+        switch (track, newTrack) {
+        case (nil, nil):
+            return
+        case let (lhs?, rhs?) where lhs.isEquivalent(to: rhs):
+            return
+        default:
+            track = newTrack
+        }
     }
 
     func toggleLyricsView() {
@@ -569,7 +640,7 @@ final class MediaService: ObservableObject {
             artwork = icon
         }
 
-        track = NowPlayingTrack(
+        setTrackIfChanged(NowPlayingTrack(
             title: title,
             artist: artist,
             album: album,
@@ -582,7 +653,7 @@ final class MediaService: ObservableObject {
             appIcon: icon,
             canSeek: duration > 0,
             sourceName: Self.displayName(for: bundleID)
-        )
+        ))
         lastElapsedTick = Date()
         updateActiveLyricIndex(for: elapsed)
         triggerEnrichmentIfNeeded(title: title, artist: artist, needsArtwork: !hasCustomArt)
@@ -616,44 +687,61 @@ final class MediaService: ObservableObject {
             distributedObservers.append(obs)
         }
 
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didTerminateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.bundleIdentifier == "com.netease.163music"
-            else { return }
-            Task { @MainActor in
-                if self?.neteaseOnlyMode == true || self?.track?.bundleIdentifier == "com.netease.163music" {
-                    self?.clearTrack()
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == "com.netease.163music" else { return }
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.neteaseApplication = NSRunningApplication.runningApplications(withBundleIdentifier: self.neteaseBundleID).first
+                    self.startNetEaseWatchTimer()
+                    if self.neteaseApplication == nil {
+                        self.lastNetEaseSnapshot = nil
+                        self.lastNetEaseAudioActive = false
+                        self.lastNetEaseAXInspectAt = .distantPast
+                        self.consecutiveNetEaseSilentTicks = 0
+                        if self.needsMediaControlHint { self.needsMediaControlHint = false }
+                        if self.neteaseOnlyMode || self.track?.bundleIdentifier == self.neteaseBundleID { self.clearTrack() }
+                    } else if self.neteaseOnlyMode {
+                        self.syncNetEaseBackgroundPlayback(forceAX: true)
+                    } else {
+                        self.refreshNativeNowPlaying()
+                    }
                 }
             }
+            workspaceObservers.append(observer)
         }
     }
 
     private func startFallbackPolling() {
-        guard pollTimer == nil else { return }
+        guard !neteaseOnlyMode, pollTimer == nil else { return }
         refreshNativeNowPlaying()
         let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshNativeNowPlaying()
             }
         }
+        timer.tolerance = 0.4
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }
 
     private func refreshAfterDelay(_ delay: TimeInterval) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.refreshNativeNowPlaying()
+            guard let self else { return }
+            if self.neteaseOnlyMode {
+                self.syncNetEaseBackgroundPlayback(forceAX: true)
+            } else {
+                self.refreshNativeNowPlaying()
+            }
         }
     }
 
     private func refreshNativeNowPlaying() {
         if mediaControlPath == nil, let foundPath = Self.locateMediaControl() {
             mediaControlPath = foundPath
-            needsMediaControlHint = false
+            if needsMediaControlHint { needsMediaControlHint = false }
             pollTimer?.invalidate()
             pollTimer = nil
             startMediaControlStream(binaryPath: foundPath)
@@ -667,8 +755,8 @@ final class MediaService: ObservableObject {
 
         if !neteaseOnlyMode {
             if isAppRunning("com.apple.Music"), let musicTrack = queryAppleMusic() {
-                needsMediaControlHint = false
-                track = musicTrack
+                if needsMediaControlHint { needsMediaControlHint = false }
+                setTrackIfChanged(musicTrack)
                 lastElapsedTick = Date()
                 updateActiveLyricIndex(for: musicTrack.elapsed)
                 triggerEnrichmentIfNeeded(
@@ -679,8 +767,8 @@ final class MediaService: ObservableObject {
                 return
             }
             if isAppRunning("com.spotify.client"), let spotifyTrack = querySpotify() {
-                needsMediaControlHint = false
-                track = spotifyTrack
+                if needsMediaControlHint { needsMediaControlHint = false }
+                setTrackIfChanged(spotifyTrack)
                 lastElapsedTick = Date()
                 updateActiveLyricIndex(for: spotifyTrack.elapsed)
                 triggerEnrichmentIfNeeded(
@@ -692,22 +780,22 @@ final class MediaService: ObservableObject {
             }
         }
         if let neteaseApp = runningNetEaseApp() {
-            needsMediaControlHint = true
-            let currentTrack = buildNetEaseTrack(from: lastNetEaseSnapshot)
-            track = currentTrack
-            inspectNetEaseAsync(pid: neteaseApp.processIdentifier)
+            if !needsMediaControlHint { needsMediaControlHint = true }
+            let currentTrack = buildNetEaseTrack(from: lastNetEaseSnapshot, audioActive: lastNetEaseAudioActive)
+            setTrackIfChanged(currentTrack)
+            inspectNetEaseAsync(pid: neteaseApp.processIdentifier, audioActive: nil)
             return
         }
-        needsMediaControlHint = false
-        track = nil
-        lyrics = []
-        activeLyricIndex = nil
+        if needsMediaControlHint { needsMediaControlHint = false }
+        if track != nil || !lyrics.isEmpty || activeLyricIndex != nil { clearTrack() }
         lastEnrichedKey = ""
         lastNetEaseSnapshot = nil
     }
 
     private func startNetEaseWatchTimer() {
         neteaseWatchTimer?.invalidate()
+        neteaseWatchTimer = nil
+        guard neteaseOnlyMode, neteaseApplication != nil else { return }
         let timer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.syncNetEaseBackgroundPlayback()
@@ -718,7 +806,7 @@ final class MediaService: ObservableObject {
         neteaseWatchTimer = timer
     }
 
-    private func syncNetEaseBackgroundPlayback() {
+    private func syncNetEaseBackgroundPlayback(forceAX: Bool = false) {
         guard neteaseOnlyMode else { return }
         let trusted = AXIsProcessTrusted()
         if isAccessibilityTrusted != trusted {
@@ -726,12 +814,18 @@ final class MediaService: ObservableObject {
         }
 
         guard let neteaseApp = runningNetEaseApp() else {
+            if needsMediaControlHint { needsMediaControlHint = false }
             if track != nil {
                 clearTrack()
             }
             lastNetEaseSnapshot = nil
+            lastNetEaseAudioActive = false
             consecutiveNetEaseSilentTicks = 0
             return
+        }
+
+        if mediaControlPath == nil, !needsMediaControlHint {
+            needsMediaControlHint = true
         }
 
         let streamIsNetEase = (mediaControlPath != nil && lastStreamBundleID == neteaseBundleID)
@@ -742,41 +836,64 @@ final class MediaService: ObservableObject {
             return
         }
 
-        let audioOutputting = PerAppAudioMixerService.isBundleOutputtingAudio(neteaseBundleID)
+        guard !isCheckingNetEaseAudio else { return }
+        isCheckingNetEaseAudio = true
+        let bundleID = neteaseBundleID
+        let pid = neteaseApp.processIdentifier
 
-        if audioOutputting {
-            consecutiveNetEaseSilentTicks = 0
-            if var current = track, current.bundleIdentifier == neteaseBundleID {
-                if !current.isPlaying {
-                    current.isPlaying = true
-                    track = current
-                    lastElapsedTick = Date()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let audioOutputting = PerAppAudioMixerService.isBundleOutputtingAudio(bundleID)
+            Task { @MainActor in
+                guard let self else { return }
+                self.isCheckingNetEaseAudio = false
+                self.lastNetEaseAudioActive = audioOutputting
+                guard self.neteaseOnlyMode, self.runningNetEaseApp()?.processIdentifier == pid else { return }
+
+                if audioOutputting {
+                    self.consecutiveNetEaseSilentTicks = 0
+                    if var current = self.track, current.bundleIdentifier == self.neteaseBundleID {
+                        if !current.isPlaying {
+                            current.isPlaying = true
+                            self.setTrackIfChanged(current)
+                            self.lastElapsedTick = Date()
+                        }
+                    } else {
+                        self.setTrackIfChanged(self.buildNetEaseTrack(from: self.lastNetEaseSnapshot, audioActive: true, fallbackPlaying: true))
+                        self.lastElapsedTick = Date()
+                    }
+
+                    let hasKnownTrack = (self.track?.bundleIdentifier == self.neteaseBundleID && self.track?.title != "网易云音乐")
+                    let axInterval: TimeInterval = (self.isMusicPanelVisible || !hasKnownTrack) ? 2.5 : 9.0
+                    let shouldInspectAX = forceAX || Date().timeIntervalSince(self.lastNetEaseAXInspectAt) >= axInterval
+                    if shouldInspectAX {
+                        self.inspectNetEaseAsync(pid: pid, audioActive: true)
+                    }
+                } else {
+                    self.consecutiveNetEaseSilentTicks += 1
+                    let axConfirmedPaused = (self.lastNetEaseSnapshot?.isPlaying == false)
+                    let isConfirmedPaused = (self.consecutiveNetEaseSilentTicks >= 2 || axConfirmedPaused)
+                    if isConfirmedPaused {
+                        if var current = self.track, current.bundleIdentifier == self.neteaseBundleID, current.isPlaying {
+                            current.isPlaying = false
+                            self.setTrackIfChanged(current)
+                        }
+                        // Confirmed paused: stop 450-node AX BFS until audio resumes or user explicitly triggers a refresh
+                        if forceAX && self.isAccessibilityTrusted {
+                            self.inspectNetEaseAsync(pid: pid, audioActive: false)
+                        }
+                    } else if self.isAccessibilityTrusted && (forceAX || self.track?.isPlaying == true) {
+                        self.inspectNetEaseAsync(pid: pid, audioActive: false)
+                    }
                 }
-            } else {
-                track = buildNetEaseTrack(from: lastNetEaseSnapshot, fallbackPlaying: true)
-                lastElapsedTick = Date()
-            }
-            inspectNetEaseAsync(pid: neteaseApp.processIdentifier)
-        } else {
-            consecutiveNetEaseSilentTicks += 1
-            let axConfirmedPaused = (lastNetEaseSnapshot?.isPlaying == false)
-            if consecutiveNetEaseSilentTicks >= 2 || axConfirmedPaused {
-                if var current = track, current.bundleIdentifier == neteaseBundleID, current.isPlaying {
-                    current.isPlaying = false
-                    track = current
-                }
-            }
-            if isAccessibilityTrusted && (track?.isPlaying == true) {
-                inspectNetEaseAsync(pid: neteaseApp.processIdentifier)
             }
         }
     }
 
     private func runningNetEaseApp() -> NSRunningApplication? {
-        NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == neteaseBundleID }
+        neteaseApplication
     }
 
-    private func inspectNetEaseAsync(pid: pid_t) {
+    private func inspectNetEaseAsync(pid: pid_t, audioActive: Bool? = nil) {
         guard !isInspectingNetEase else { return }
         guard AXIsProcessTrusted() else {
             lastAXDebugSummary = "AXIsProcessTrusted=false"
@@ -784,20 +901,24 @@ final class MediaService: ObservableObject {
         }
 
         isInspectingNetEase = true
+        lastNetEaseAXInspectAt = Date()
         let shouldSetCEF = (configuredCEFPid != pid)
         if shouldSetCEF { configuredCEFPid = pid }
+        let bundleID = neteaseBundleID
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let snap = Self.inspectNetEaseAX(pid: pid, enableCEF: shouldSetCEF)
+            let resolvedAudioActive = audioActive ?? PerAppAudioMixerService.isBundleOutputtingAudio(bundleID)
             Task { @MainActor in
                 guard let self else { return }
                 self.isInspectingNetEase = false
+                self.lastNetEaseAudioActive = resolvedAudioActive
                 self.lastAXDebugSummary = snap.debugSummary
                 self.lastNetEaseSnapshot = snap
 
                 guard self.runningNetEaseApp() != nil else { return }
-                let updated = self.buildNetEaseTrack(from: snap)
-                self.track = updated
+                let updated = self.buildNetEaseTrack(from: snap, audioActive: resolvedAudioActive)
+                self.setTrackIfChanged(updated)
                 self.lastElapsedTick = Date()
                 self.updateActiveLyricIndex(for: updated.elapsed)
 
@@ -813,7 +934,7 @@ final class MediaService: ObservableObject {
         }
     }
 
-    private func buildNetEaseTrack(from snap: NetEaseAXSnapshot?, fallbackPlaying: Bool? = nil) -> NowPlayingTrack {
+    private func buildNetEaseTrack(from snap: NetEaseAXSnapshot?, audioActive: Bool, fallbackPlaying: Bool? = nil) -> NowPlayingTrack {
         let icon = Self.appIcon(for: neteaseBundleID)
         let existingValid = (track?.bundleIdentifier == neteaseBundleID && track?.title != "网易云音乐") ? track : nil
         let title = snap?.title ?? existingValid?.title ?? "网易云音乐"
@@ -824,7 +945,6 @@ final class MediaService: ObservableObject {
             return isAccessibilityTrusted ? "播放歌曲后将自动识别封面与歌词" : "请先在「设备控制和数据访问」中授权 NotchFlow"
         }()
 
-        let audioActive = PerAppAudioMixerService.isBundleOutputtingAudio(neteaseBundleID)
         let playing = fallbackPlaying ?? (audioActive ? true : (snap?.isPlaying ?? false))
 
         let sameSong = (track?.bundleIdentifier == neteaseBundleID)
@@ -1339,6 +1459,7 @@ final class MediaService: ObservableObject {
     // MARK: - Cover & Lyrics Enrichment
 
     private func triggerEnrichmentIfNeeded(title: String, artist: String, needsArtwork: Bool) {
+        guard onlineMetadataEnabled else { return }
         let key = "\(title.lowercased())|\(artist.lowercased())"
         if key == lastEnrichedKey {
             if !needsArtwork || (track?.artwork != nil && track?.artwork !== track?.appIcon) {
@@ -1453,7 +1574,7 @@ final class MediaService: ObservableObject {
     }
 
     private func isAppRunning(_ bundleID: String) -> Bool {
-        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == bundleID }
+        !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
     }
 
     private func runAppleScript(_ source: String) {
@@ -1473,10 +1594,15 @@ final class MediaService: ObservableObject {
     }
 
     private static func appIcon(for bundleID: String) -> NSImage? {
+        if let cached = appIconCache[bundleID] {
+            return cached
+        }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
             return nil
         }
-        return NSWorkspace.shared.icon(forFile: url.path)
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        appIconCache[bundleID] = icon
+        return icon
     }
 
     private static func displayName(for bundleID: String?) -> String {

@@ -78,7 +78,7 @@ final class AppState: ObservableObject {
             }
         }
     }
-    @Published var selectedScreenIndex: Int = 0
+    @Published private(set) var preferredScreenID = UserDefaults.standard.string(forKey: "preferredScreenID")
     @Published var isHoveringNotch: Bool = false
     @Published private(set) var activeAlert: NotchAlert?
 
@@ -98,7 +98,6 @@ final class AppState: ObservableObject {
 
     var compactLeftWingWidth: CGFloat {
         let base: CGFloat = {
-            if systemHUD.activeHUD != nil { return 78 }
             if agentMonitor.hasRunningAgent || agentMonitor.hasWaitingAgent { return 38 }
             if pomodoro.isRunning || pomodoro.hasRemainingLessThanTotal { return 38 }
             if mediaService.hasActiveTrack { return 38 }
@@ -118,7 +117,6 @@ final class AppState: ObservableObject {
         let pomoExtra: CGFloat = pomoActive ? 42 : 0
 
         let base: CGFloat = {
-            if systemHUD.activeHUD != nil { return 102 }
             if agentMonitor.hasRunningAgent || agentMonitor.hasWaitingAgent {
                 return 52 + awakeExtra + musicWaveExtra + pomoExtra
             }
@@ -182,9 +180,12 @@ final class AppState: ObservableObject {
     }
 
     func cycleScreen() {
-        let count = NSScreen.screens.count
-        guard count > 0 else { return }
-        selectedScreenIndex = (selectedScreenIndex + 1) % count
+        let screens = NSScreen.screens
+        guard let current = NotchGeometry.resolveScreen(preferredScreenID),
+              let index = screens.firstIndex(of: current),
+              let id = NotchGeometry.identifier(for: screens[(index + 1) % screens.count]) else { return }
+        preferredScreenID = id
+        UserDefaults.standard.set(id, forKey: "preferredScreenID")
     }
 
     func quitApp() {
@@ -339,20 +340,16 @@ final class AppState: ObservableObject {
 
         mediaService.isMusicPanelVisible = (isExpanded && activeTab == .music)
         audioMixer.setPanelVisible(isExpanded && activeTab == .mixer)
-        systemHUD.suppressHUD = isExpanded && activeTab == .mixer
+        systemHUD.isMixerVisible = isExpanded && activeTab == .mixer
     }
 
     private func forwardServiceUpdates() {
         let publishers: [ObservableObjectPublisher] = [
             mediaService.objectWillChange,
-            systemMonitor.objectWillChange,
             keepAwake.objectWillChange,
             pomodoro.objectWillChange,
-            screenRecord.objectWillChange,
-            clipboard.objectWillChange,
             systemHUD.objectWillChange,
-            agentMonitor.objectWillChange,
-            audioMixer.objectWillChange
+            agentMonitor.objectWillChange
         ]
         for pub in publishers {
             pub.sink { [weak self] _ in
